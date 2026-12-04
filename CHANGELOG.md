@@ -1,0 +1,11 @@
+# Changelog
+
+## 2.0.0
+
+Consolidates reviewed unpublished extraction improvements and portable native deployment support: exact account attestation; protected cache/spill and redirect boundaries; bounded Reddit/text continuation; conservative page coverage; typed origin failures; configurable system Node/Playwright; free-safe defaults.
+
+Includes the optional local-browser0.2.0 companion and SearXNG-first discovery router, required current-Hermes compatibility patch/tests and a separately licensed optional native Firecrawl patch queue. Discovery remains separate from extraction and interactive browsing.
+
+Breaking defaults: no automatic managed-browser fallback, keyless budget zero, no private operator account or frozen Chrome path. Existing configurations must explicitly choose permitted optional adapters. Legacy paid-browser API compatibility is not claimed for the current Hermes core.
+
+No account state, production destinations, private seed, browser binary or credentials are shipped. Deployment versions are test receipts, not permanent runtime freezes.

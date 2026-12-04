@@ -1,26 +1,61 @@
 name: ci
-
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: resilient_extract
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install dependencies
+          path: resilient_extract
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Provision tested Hermes source contract fixture
+        shell: bash
         run: |
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install pytest
-      - name: Run tests
-        run: cd tests && PYTHONPATH=.. pytest -q test_provider.py
+          set -euo pipefail
+          git init "$RUNNER_TEMP/hermes-core"
+          git -C "$RUNNER_TEMP/hermes-core" remote add origin https://github.com/NousResearch/hermes-agent.git
+          git -C "$RUNNER_TEMP/hermes-core" fetch --depth 1 origin a6d60eda2aa6d0bf59189a79647ca8e35600a141
+          git -C "$RUNNER_TEMP/hermes-core" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/hermes-core" apply --check "$GITHUB_WORKSPACE/resilient_extract/compat/hermes/web-contracts.patch"
+          git -C "$RUNNER_TEMP/hermes-core" apply "$GITHUB_WORKSPACE/resilient_extract/compat/hermes/web-contracts.patch"
+          cd "$RUNNER_TEMP/hermes-core"
+          source ./activate --test-extras=web
+          printf 'TEST_PYTHON=%s\n' "$__HERMES_TEST_PYTHON" >> "$GITHUB_ENV"
+          printf 'HERMES_REPO=%s\n' "$RUNNER_TEMP/hermes-core" >> "$GITHUB_ENV"
+      - name: Node dependency without browser download
+        run: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --prefix "$RUNNER_TEMP/browser-deps" playwright
+      - name: Every plugin Python and Node shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$HERMES_REPO"
+          export NODE_PATH="$RUNNER_TEMP/browser-deps/node_modules"
+          target="$RUNNER_TEMP/plugin-home"
+          mkdir -p "$target/plugins/web/resilient_extract" "$target/plugins/web/local_browser" "$target/scripts"
+          cp ./*.py ./*.js plugin.yaml "$target/plugins/web/resilient_extract/"
+          cp -R tests "$target/plugins/web/resilient_extract/"
+          cp -R companions/local_browser/. "$target/plugins/web/local_browser/"
+          cp companions/scripts/web_managed_tab.py "$target/scripts/"
+          cd "$target/plugins/web/resilient_extract"
+          "$TEST_PYTHON" -m pytest -q tests
+          node --test tests/*.test.js
+          cd "$target/plugins/web/local_browser"
+          "$TEST_PYTHON" -m pytest -q tests
+          node --test tests/*.test.js tests/*.cjs
+      - name: Patch and repository hygiene
+        run: git diff --check

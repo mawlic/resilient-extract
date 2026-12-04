@@ -1,0 +1,9 @@
+name: web-local-browser
+version: 0.2.0
+description: Local persistent Playwright Chromium search and extraction with separate per-request tabs
+kind: backend
+author: Oleg Tretyak, Hermes Agent
+provides_web_providers:
+  - local-browser
+  - search-pipeline
+requires_env: []

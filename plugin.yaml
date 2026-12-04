@@ -1,6 +1,6 @@
 name: web-resilient-extract
-version: 1.2.3
-description: Direct Reddit Atom plus ordered Firecrawl, Bright Data and bounded Browser Use fallback
+version: 2.0.0
+description: Per-URL Firecrawl/local browser routing, Ozon regional browser, optional Bright Data collectors, regional CBR and partial free-tier rescue
 author: Oleg Tretyak
 kind: backend
 license: MIT

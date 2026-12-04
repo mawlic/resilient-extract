@@ -1,0 +1,613 @@
+diff --git a/apps/api/src/config.ts b/apps/api/src/config.ts
+index 52a1994..6ab3922 100644
+--- a/apps/api/src/config.ts
++++ b/apps/api/src/config.ts
+@@ -98,6 +98,11 @@ const configSchema = z.object({
+   SEARXNG_ENGINES: z.string().optional(),
+   SEARXNG_CATEGORIES: z.string().optional(),
+ 
++  // Carried native self-hosted inline admission, deliberately opt-in by explicit legacy flag.
++  USE_DB_AUTHENTICATION: z.stringbool().optional(),
++  SELF_HOSTED_INLINE_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(2),
++  SELF_HOSTED_INLINE_QUEUE_LIMIT: z.coerce.number().int().min(1).max(128).default(16),
++
+   // Worker Configuration
+   WORKER_PORT: z.coerce.number().default(3005),
+   NUQ_WORKER_PORT: coercedNumberWithFallback(3000),
+diff --git a/apps/api/src/controllers/v2/parse.ts b/apps/api/src/controllers/v2/parse.ts
+index 1d27466..e34946c 100644
+--- a/apps/api/src/controllers/v2/parse.ts
++++ b/apps/api/src/controllers/v2/parse.ts
+@@ -1,3 +1,4 @@
++import { bindClientDisconnect } from "../../services/worker/client-disconnect";
+ import type { NextFunction, Request, Response } from "express";
+ import { z } from "zod";
+ 
+@@ -500,7 +501,7 @@ export async function parseController(
+             aborter.abort();
+           }, timeout * 0.667);
+         }
+-        req.on("close", () => aborter.abort());
++        bindClientDisconnect(res, aborter);
+ 
+         const baseConcurrency = await currentLimits().concurrency(ctx);
+         const concurrency =
+diff --git a/apps/api/src/controllers/v2/scrape.ts b/apps/api/src/controllers/v2/scrape.ts
+index ce27824..b46e718 100644
+--- a/apps/api/src/controllers/v2/scrape.ts
++++ b/apps/api/src/controllers/v2/scrape.ts
+@@ -1,3 +1,4 @@
++import { bindClientDisconnect } from "../../services/worker/client-disconnect";
+ import type { Response } from "express";
+ import { z } from "zod";
+ 
+@@ -242,7 +243,7 @@ export async function scrapeController(
+             aborter.abort();
+           }, timeout * 0.667);
+         }
+-        req.on("close", () => aborter.abort());
++        bindClientDisconnect(res, aborter);
+ 
+         const baseConcurrency = await currentLimits().concurrency(ctx);
+         const concurrency =
+diff --git a/apps/api/src/harness.ts b/apps/api/src/harness.ts
+index 3e08510..a1e378f 100644
+--- a/apps/api/src/harness.ts
++++ b/apps/api/src/harness.ts
+@@ -888,7 +888,7 @@ async function startServices(command?: Array<string>): Promise<Services> {
+ 
+   const roleCommand = (role: string, script: string) =>
+     process.argv[2] === "--start-docker"
+-      ? `node ${shellEscape(roleEntry)} ${role}`
++      ? `node ${role === "api" ? "--max-old-space-size=768 " : ""}${shellEscape(roleEntry)} ${role}`
+       : `pnpm ${script}`;
+   const nuqWorkerRole =
+     config.NUQ_BACKEND === "fdb" ? "nuq-fdb-worker" : "nuq-worker";
+diff --git a/apps/api/src/services/queue-worker.ts b/apps/api/src/services/queue-worker.ts
+index 8d0805f..32df6e9 100644
+--- a/apps/api/src/services/queue-worker.ts
++++ b/apps/api/src/services/queue-worker.ts
+@@ -205,7 +205,7 @@ app.get("/liveness", (req, res) => {
+ });
+ 
+ const workerPort = config.WORKER_PORT || config.PORT;
+-app.listen(workerPort, (error?: Error) => {
++app.listen(workerPort, process.env.HOST || "127.0.0.1", (error?: Error) => {
+   if (error) {
+     _logger.error("Failed to start liveness endpoint", {
+       error,
+diff --git a/apps/api/src/services/worker/nuq-prefetch-worker.ts b/apps/api/src/services/worker/nuq-prefetch-worker.ts
+index 6df4fa5..1fd32ef 100644
+--- a/apps/api/src/services/worker/nuq-prefetch-worker.ts
++++ b/apps/api/src/services/worker/nuq-prefetch-worker.ts
+@@ -29,6 +29,7 @@ export async function start() {
+ 
+   const server = app.listen(
+     config.NUQ_PREFETCH_WORKER_PORT,
++    process.env.HOST || "127.0.0.1",
+     (error?: Error) => {
+       if (error) {
+         logger.error("Failed to start NuQ prefetch worker metrics server", {
+diff --git a/apps/api/src/services/worker/nuq-reconciler-worker.ts b/apps/api/src/services/worker/nuq-reconciler-worker.ts
+index 581e3f1..c90e6a2 100644
+--- a/apps/api/src/services/worker/nuq-reconciler-worker.ts
++++ b/apps/api/src/services/worker/nuq-reconciler-worker.ts
+@@ -53,6 +53,7 @@ export async function start() {
+ 
+   const server = app.listen(
+     config.NUQ_RECONCILER_WORKER_PORT,
++    process.env.HOST || "127.0.0.1",
+     (error?: Error) => {
+       if (error) {
+         _logger.error("Failed to start NuQ reconciler worker", {
+diff --git a/apps/api/src/services/worker/nuq-worker-runner.ts b/apps/api/src/services/worker/nuq-worker-runner.ts
+index 5280527..39d9397 100644
+--- a/apps/api/src/services/worker/nuq-worker-runner.ts
++++ b/apps/api/src/services/worker/nuq-worker-runner.ts
+@@ -106,7 +106,7 @@ export async function runNuqWorker(options: {
+     }
+   });
+ 
+-  const server = app.listen(config.NUQ_WORKER_PORT, (error?: Error) => {
++  const server = app.listen(config.NUQ_WORKER_PORT, process.env.HOST || "127.0.0.1", (error?: Error) => {
+     if (error) {
+       _logger.error("Failed to start NuQ worker metrics server", {
+         module: options.serviceName,
+diff --git a/apps/api/src/services/worker/team-semaphore.ts b/apps/api/src/services/worker/team-semaphore.ts
+index 59836bb..35d5904 100644
+--- a/apps/api/src/services/worker/team-semaphore.ts
++++ b/apps/api/src/services/worker/team-semaphore.ts
+@@ -1,3 +1,4 @@
++import { withSelfHostedScrapePermit } from "./self-hosted-inline-limit";
+ import {
+   pushConcurrencyLimitActiveJob,
+   removeConcurrencyLimitActiveJob,
+@@ -327,6 +328,10 @@ async function withSemaphore<T>(
+   func: (limited: boolean) => Promise<T>,
+   ctx: RequestContext,
+ ): Promise<T> {
++  if (config.USE_DB_AUTHENTICATION === false) {
++    return await withSelfHostedScrapePermit(signal, timeoutMs, () => func(false));
++  }
++
+   if (limit === null) {
+     _logger.debug(`Bypassing concurrency limit for ${teamId}`, {
+       teamId,
+diff --git a/apps/playwright-service-ts/api.ts b/apps/playwright-service-ts/api.ts
+index 5821a94..a22f52d 100644
+--- a/apps/playwright-service-ts/api.ts
++++ b/apps/playwright-service-ts/api.ts
+@@ -16,7 +16,7 @@ import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
+ dotenv.config();
+ 
+ const app = express();
+-const port = process.env.PORT || 3003;
++const port = Number(process.env.PORT || 3003);
+ 
+ app.use(express.json());
+ 
+@@ -163,13 +163,13 @@ let browser: Browser;
+ const initializeBrowser = async () => {
+   browser = await chromium.launch({
+     headless: true,
++    handleSIGTERM: false,
++    channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || 'chrome',
++    chromiumSandbox: true,
+     args: [
+-      '--no-sandbox',
+-      '--disable-setuid-sandbox',
+       '--disable-dev-shm-usage',
+       '--disable-accelerated-2d-canvas',
+       '--no-first-run',
+-      '--no-zygote',
+       '--disable-gpu',
+     ],
+   });
+@@ -542,7 +542,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
+ const start = async () => {
+   ssrfProxyPort = await startSSRFProxy();
+   await initializeBrowser();
+-  app.listen(port, () => {
++  app.listen(port, process.env.HOST || '127.0.0.1', () => {
+     console.log(`Server is running on port ${port}`);
+   });
+ };
+@@ -552,6 +552,21 @@ start().catch((error) => {
+ });
+ 
+ if (require.main === module) {
++  process.on('SIGTERM', () => {
++    const deadline = setTimeout(() => {
++      console.error('Browser shutdown timed out');
++      process.exit(1);
++    }, 10000);
++    shutdownBrowser().then(() => {
++      clearTimeout(deadline);
++      console.log('Browser closed');
++      process.exit(0);
++    }).catch((error) => {
++      clearTimeout(deadline);
++      console.error('Browser shutdown failed:', error);
++      process.exit(1);
++    });
++  });
+   process.on('SIGINT', () => {
+     shutdownBrowser().then(() => {
+       console.log('Browser closed');
+diff --git a/apps/playwright-service-ts/helpers/ssrf.ts b/apps/playwright-service-ts/helpers/ssrf.ts
+index 3e72c4c..4d89fcc 100644
+--- a/apps/playwright-service-ts/helpers/ssrf.ts
++++ b/apps/playwright-service-ts/helpers/ssrf.ts
+@@ -3,6 +3,13 @@ import { lookup } from 'dns/promises';
+ import IPAddr from 'ipaddr.js';
+ import { PrepareRequestFunction, RequestError } from 'proxy-chain';
+ 
++type FakeDnsPolicy = { ranges: string[]; hosts: string[] };
++
++const configuredFakeDns = (): FakeDnsPolicy => ({
++  ranges: (process.env.TRUSTED_FAKE_DNS_RANGES || '').split(',').filter(Boolean),
++  hosts: (process.env.TRUSTED_FAKE_DNS_HOSTS || '').split(',').map(h => h.trim().toLowerCase()).filter(Boolean),
++});
++
+ type Resolver = (hostname: string) => Promise<LookupAddress[]>;
+ 
+ const defaultResolver: Resolver = (hostname) => lookup(hostname, { all: true });
+@@ -15,10 +22,20 @@ const defaultResolver: Resolver = (hostname) => lookup(hostname, { all: true });
+ export const resolvePublicAddresses = async (
+   hostname: string,
+   resolve: Resolver = defaultResolver,
++  fakeDns: FakeDnsPolicy = configuredFakeDns(),
+ ): Promise<LookupAddress[] | null> => {
+   const host = hostname.toLowerCase().replace(/\.$/, '');
+   if (!host) return null;
+ 
++  const literal = IPAddr.isValid(host);
++  const approvedHost = !literal && fakeDns.hosts.some(root =>
++    /^[a-z0-9.-]+\.[a-z]{2,}$/.test(root) && (host === root || host.endsWith(`.${root}`)));
++  const fakeRanges = fakeDns.ranges.filter(r => ['198.18.0.0/15', '2001:2::/48'].includes(r)).map(r => IPAddr.parseCIDR(r));
++  const approvedAddress = (address: string): boolean => {
++    const ip = IPAddr.parse(address);
++    return ip.range() === 'unicast' || (approvedHost && fakeRanges.some(([network, bits]) =>
++      ip.kind() === network.kind() && ip.match(network, bits)));
++  };
+   let addresses: LookupAddress[];
+   if (IPAddr.isValid(host)) {
+     const ip = IPAddr.parse(host);
+@@ -34,7 +51,7 @@ export const resolvePublicAddresses = async (
+   }
+   if (
+     addresses.length === 0 ||
+-    addresses.some((a) => IPAddr.parse(a.address).range() !== 'unicast')
++    addresses.some((a) => !approvedAddress(a.address))
+   ) {
+     return null;
+   }
+diff --git a/apps/api/src/services/worker/__tests__/client-disconnect.test.ts b/apps/api/src/services/worker/__tests__/client-disconnect.test.ts
+new file mode 100644
+index 0000000..19e041c
+--- /dev/null
++++ b/apps/api/src/services/worker/__tests__/client-disconnect.test.ts
+@@ -0,0 +1,100 @@
++import { afterEach, describe, expect, it } from "vitest";
++import express from "express";
++import http, { type Server } from "node:http";
++import fs from "node:fs";
++import path from "node:path";
++import { bindClientDisconnect } from "../client-disconnect";
++import { InlineScrapeLimiter } from "../self-hosted-inline-limit";
++
++const servers: Server[] = [];
++afterEach(async () => {
++  await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))));
++});
++
++async function serve(app: express.Express): Promise<string> {
++  const server = await new Promise<Server>(resolve => {
++    const instance = app.listen(0, "127.0.0.1", () => resolve(instance));
++  });
++  servers.push(server);
++  const address = server.address();
++  if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
++  return `http://127.0.0.1:${address.port}`;
++}
++
++describe("inline scrape cancellation on a real HTTP connection", () => {
++  it("wires the response-disconnect guard at all inline scrape entrypoints", () => {
++    for (const entrypoint of ["v2/scrape.ts", "v2/parse.ts"]) {
++      const source = fs.readFileSync(path.resolve(__dirname, `../../../controllers/${entrypoint}`), "utf8");
++      expect(source, entrypoint).toContain("bindClientDisconnect(res, aborter)");
++      expect(source, entrypoint).not.toContain('req.on("close", () => aborter.abort())');
++    }
++  });
++
++  it("does not abort a complete POST merely because its request body closed while queued", async () => {
++    const limiter = new InlineScrapeLimiter(1, 1);
++    let release!: () => void;
++    const held = limiter.withPermit(new AbortController().signal, 1000,
++      () => new Promise<void>(resolve => { release = resolve; }));
++    let requestClosed!: () => void;
++    const closed = new Promise<void>(resolve => { requestClosed = resolve; });
++    let handlerStarted!: () => void;
++    const started = new Promise<void>(resolve => { handlerStarted = resolve; });
++    const app = express();
++    app.use(express.json());
++    app.post("/scrape", async (req, res) => {
++      const aborter = new AbortController();
++      bindClientDisconnect(res, aborter);
++      req.once("close", requestClosed);
++      handlerStarted();
++      try {
++        await limiter.withPermit(aborter.signal, 1000, async () => {});
++        res.status(200).json({ success: true });
++      } catch (error) {
++        res.status(408).json({ code: (error as { code?: string }).code });
++      }
++    });
++    const url = await serve(app);
++    const response = fetch(`${url}/scrape`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
++    await started;
++    await closed;
++    release();
++    await held;
++    const result = await response;
++    expect(result.status).toBe(200);
++    expect(await result.json()).toEqual({ success: true });
++  });
++
++  it("aborts queued work when the response connection actually disconnects", async () => {
++    const limiter = new InlineScrapeLimiter(1, 1);
++    let release!: () => void;
++    const held = limiter.withPermit(new AbortController().signal, 1000,
++      () => new Promise<void>(resolve => { release = resolve; }));
++    let handlerStarted!: () => void;
++    const started = new Promise<void>(resolve => { handlerStarted = resolve; });
++    let disconnected!: () => void;
++    const disconnect = new Promise<void>(resolve => { disconnected = resolve; });
++    const app = express();
++    app.use(express.json());
++    app.post("/scrape", async (_req, res) => {
++      const aborter = new AbortController();
++      bindClientDisconnect(res, aborter);
++      aborter.signal.addEventListener("abort", disconnected, { once: true });
++      handlerStarted();
++      try {
++        await limiter.withPermit(aborter.signal, 1000, async () => {});
++        res.status(200).json({ success: true });
++      } catch { /* the peer disconnected; no response can be sent */ }
++    });
++    const url = await serve(app);
++    const request = http.request(url + "/scrape", { method: "POST", headers: { "Content-Type": "application/json" } });
++    request.on("error", () => {});
++    request.end("{}");
++    await started;
++    request.destroy();
++    await disconnect;
++    release();
++    await held;
++    await expect(limiter.withPermit(new AbortController().signal, 100, async () => "free"))
++      .resolves.toBe("free");
++  });
++});
+diff --git a/apps/api/src/services/worker/__tests__/self-hosted-inline-admission.test.ts b/apps/api/src/services/worker/__tests__/self-hosted-inline-admission.test.ts
+new file mode 100644
+index 0000000..d7b3cbe
+--- /dev/null
++++ b/apps/api/src/services/worker/__tests__/self-hosted-inline-admission.test.ts
+@@ -0,0 +1,38 @@
++import { describe, expect, it, vi } from "vitest";
++vi.mock("../../../config", () => ({
++  config: { USE_DB_AUTHENTICATION: false, SELF_HOSTED_INLINE_CONCURRENCY: 1,
++    SELF_HOSTED_INLINE_QUEUE_LIMIT: 1 },
++}));
++import { withSelfHostedScrapePermit } from "../self-hosted-inline-limit";
++import { config } from "../../../config";
++
++describe("self-hosted scrape admission", () => {
++  it("limits inline work rather than bypassing self-hosted concurrency", async () => {
++    let finish!: () => void;
++    const first = withSelfHostedScrapePermit(new AbortController().signal, 500,
++      () => new Promise<string>(resolve => { finish = () => resolve("first"); }));
++    const second = withSelfHostedScrapePermit(new AbortController().signal, 500,
++      async () => "second");
++    const third = withSelfHostedScrapePermit(new AbortController().signal, 500,
++      async () => "third");
++    await expect(third).rejects.toMatchObject({ code: "CONCURRENCY_QUEUE_TIMEOUT" });
++    finish();
++    await expect(Promise.all([first, second])).resolves.toEqual(["first", "second"]);
++  });
++
++  it("does not limit the hosted deployment path", async () => {
++    config.USE_DB_AUTHENTICATION = true;
++    try {
++      let finish!: () => void;
++      const first = withSelfHostedScrapePermit(new AbortController().signal, 10,
++        () => new Promise<string>(resolve => { finish = () => resolve("first"); }));
++      const second = withSelfHostedScrapePermit(new AbortController().signal, 10,
++        async () => "hosted second");
++      await expect(second).resolves.toBe("hosted second");
++      finish();
++      await first;
++    } finally {
++      config.USE_DB_AUTHENTICATION = false;
++    }
++  });
++});
+diff --git a/apps/api/src/services/worker/__tests__/self-hosted-inline-limit.test.ts b/apps/api/src/services/worker/__tests__/self-hosted-inline-limit.test.ts
+new file mode 100644
+index 0000000..ce5a997
+--- /dev/null
++++ b/apps/api/src/services/worker/__tests__/self-hosted-inline-limit.test.ts
+@@ -0,0 +1,72 @@
++import { describe, expect, it } from "vitest";
++import { InlineScrapeLimiter } from "../self-hosted-inline-limit";
++
++describe("self-hosted inline scrape limiter", () => {
++  it("bounds simultaneous scrapes and grants queued work in order", async () => {
++    const limiter = new InlineScrapeLimiter(2, 4);
++    let running = 0;
++    let peak = 0;
++    const order: number[] = [];
++    const calls = Array.from({ length: 6 }, (_, id) => limiter.withPermit(
++      new AbortController().signal, 500, async () => {
++        running++;
++        peak = Math.max(peak, running);
++        order.push(id);
++        await new Promise(resolve => setTimeout(resolve, 10));
++        running--;
++      },
++    ));
++    await Promise.all(calls);
++    expect(peak).toBe(2);
++    expect(order).toEqual([0, 1, 2, 3, 4, 5]);
++  });
++
++  it("publishes active and waiting gauges while work is queued", async () => {
++    const { register } = await import("prom-client");
++    const limiter = new InlineScrapeLimiter(1, 2);
++    let finish!: () => void;
++    const first = limiter.withPermit(new AbortController().signal, 500,
++      () => new Promise<void>(resolve => { finish = resolve; }));
++    const second = limiter.withPermit(new AbortController().signal, 500, async () => {});
++    const during = await register.metrics();
++    expect(during).toContain("selfhost_inline_scrape_active 1");
++    expect(during).toContain("selfhost_inline_scrape_waiting 1");
++    finish();
++    await Promise.all([first, second]);
++    const after = await register.metrics();
++    expect(after).toContain("selfhost_inline_scrape_active 0");
++    expect(after).toContain("selfhost_inline_scrape_waiting 0");
++  });
++
++  it("drops aborted waiters and frees permits after a failed scrape", async () => {
++    const limiter = new InlineScrapeLimiter(1, 1);
++    let finish!: () => void;
++    const first = limiter.withPermit(new AbortController().signal, 500,
++      () => new Promise<void>(resolve => { finish = resolve; }));
++    const controller = new AbortController();
++    const waiting = limiter.withPermit(controller.signal, 500, async () => {});
++    controller.abort();
++    await expect(waiting).rejects.toMatchObject({ code: "CONCURRENCY_QUEUE_TIMEOUT" });
++    finish();
++    await first;
++    await expect(limiter.withPermit(new AbortController().signal, 100,
++      async () => { throw new Error("scrape failed"); })).rejects.toThrow("scrape failed");
++    await expect(limiter.withPermit(new AbortController().signal, 100,
++      async () => "recovered")).resolves.toBe("recovered");
++  });
++
++  it("bounds the waiting queue and times out rather than hanging", async () => {
++    const limiter = new InlineScrapeLimiter(1, 1);
++    let finish!: () => void;
++    const first = limiter.withPermit(new AbortController().signal, 500,
++      () => new Promise<void>(resolve => { finish = resolve; }));
++    const waiting = limiter.withPermit(new AbortController().signal, 15, async () => "queued");
++    await expect(limiter.withPermit(new AbortController().signal, 100,
++      async () => "overflow")).rejects.toMatchObject({ code: "CONCURRENCY_QUEUE_TIMEOUT" });
++    await expect(waiting).rejects.toMatchObject({ code: "CONCURRENCY_QUEUE_TIMEOUT" });
++    finish();
++    await first;
++    await expect(limiter.withPermit(new AbortController().signal, 100,
++      async () => "after timeout")).resolves.toBe("after timeout");
++  });
++});
+diff --git a/apps/api/src/services/worker/client-disconnect.ts b/apps/api/src/services/worker/client-disconnect.ts
+new file mode 100644
+index 0000000..c40b48b
+--- /dev/null
++++ b/apps/api/src/services/worker/client-disconnect.ts
+@@ -0,0 +1,9 @@
++import type { Response } from "express";
++
++/** An IncomingMessage 'close' also fires when the complete request body is read.
++ * Only an unfinished response closing means the caller disconnected. */
++export function bindClientDisconnect(res: Response, aborter: AbortController): void {
++  res.once("close", () => {
++    if (!res.writableEnded) aborter.abort();
++  });
++}
+diff --git a/apps/api/src/services/worker/self-hosted-inline-limit.ts b/apps/api/src/services/worker/self-hosted-inline-limit.ts
+new file mode 100644
+index 0000000..9969757
+--- /dev/null
++++ b/apps/api/src/services/worker/self-hosted-inline-limit.ts
+@@ -0,0 +1,82 @@
++import { ConcurrencyQueueTimeoutError } from "../../lib/error";
++import { config } from "../../config";
++import { Gauge, Histogram } from "prom-client";
++
++const activeGauge = new Gauge({
++  name: "selfhost_inline_scrape_active",
++  help: "Active self-hosted inline scrape permits",
++});
++const waitingGauge = new Gauge({
++  name: "selfhost_inline_scrape_waiting",
++  help: "Self-hosted inline scrapes waiting for a permit",
++});
++const waitSeconds = new Histogram({
++  name: "selfhost_inline_scrape_wait_seconds",
++  help: "Time spent waiting for a self-hosted inline scrape permit",
++  buckets: [0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 30, 60],
++});
++
++/** Process-local admission control for synchronous self-hosted scrape requests. */
++export class InlineScrapeLimiter {
++  private active = 0;
++  private waiting: Array<() => void> = [];
++
++  constructor(private readonly max: number, private readonly maxWaiting: number) {}
++
++  async withPermit<T>(signal: AbortSignal, timeoutMs: number, work: () => Promise<T>): Promise<T> {
++    if (signal.aborted) throw new ConcurrencyQueueTimeoutError();
++    if (this.active >= this.max || this.waiting.length) {
++      if (this.waiting.length >= this.maxWaiting) throw new ConcurrencyQueueTimeoutError();
++      await new Promise<void>((resolve, reject) => {
++        let timer: ReturnType<typeof setTimeout>;
++        const queuedAt = Date.now();
++        const cancel = () => {
++          this.waiting = this.waiting.filter(waiter => waiter !== grant);
++          waitingGauge.set(this.waiting.length);
++          clearTimeout(timer);
++          signal.removeEventListener("abort", cancel);
++          reject(new ConcurrencyQueueTimeoutError());
++        };
++        const grant = () => {
++          clearTimeout(timer);
++          signal.removeEventListener("abort", cancel);
++          waitSeconds.observe((Date.now() - queuedAt) / 1000);
++          resolve();
++        };
++        this.waiting.push(grant);
++        waitingGauge.set(this.waiting.length);
++        signal.addEventListener("abort", cancel, { once: true });
++        timer = setTimeout(cancel, timeoutMs);
++      });
++    } else {
++      this.active++;
++      activeGauge.set(this.active);
++    }
++    try {
++      return await work();
++    } finally {
++      const next = this.waiting.shift();
++      if (next) {
++        waitingGauge.set(this.waiting.length);
++        next();
++      } else {
++        this.active--;
++        activeGauge.set(this.active);
++      }
++    }
++  }
++}
++
++const inlineLimiter = new InlineScrapeLimiter(
++  config.SELF_HOSTED_INLINE_CONCURRENCY,
++  config.SELF_HOSTED_INLINE_QUEUE_LIMIT,
++);
++
++export function withSelfHostedScrapePermit<T>(
++  signal: AbortSignal,
++  timeoutMs: number,
++  work: () => Promise<T>,
++): Promise<T> {
++  if (config.USE_DB_AUTHENTICATION === true) return work();
++  return inlineLimiter.withPermit(signal, timeoutMs, work);
++}
+diff --git a/apps/api/tests/native-security.test.cjs b/apps/api/tests/native-security.test.cjs
+new file mode 100644
+index 0000000..46840a3
+--- /dev/null
++++ b/apps/api/tests/native-security.test.cjs
+@@ -0,0 +1,7 @@
++const {test}=require('node:test');const assert=require('node:assert/strict');const fs=require('node:fs');const path=require('node:path');
++for(const name of ['queue-worker.ts','worker/nuq-worker-runner.ts','worker/nuq-prefetch-worker.ts','worker/nuq-reconciler-worker.ts']) test('private native listener '+name,()=>{
++ const source=fs.readFileSync(path.join(__dirname,'../src/services',name),'utf8');
++ assert.equal(source.includes('process.env.HOST || "127.0.0.1"'),true,'worker health listener must bind private host');
++});
++
++test('API role retains its native heap budget',()=>{const s=fs.readFileSync(path.join(__dirname,'../src/harness.ts'),'utf8');assert.equal(s.includes('--max-old-space-size=768'),true);assert.equal(s.includes('role === "api"'),true);});
+diff --git a/apps/playwright-service-ts/helpers/native-fake-dns.spec.ts b/apps/playwright-service-ts/helpers/native-fake-dns.spec.ts
+new file mode 100644
+index 0000000..dfb1890
+--- /dev/null
++++ b/apps/playwright-service-ts/helpers/native-fake-dns.spec.ts
+@@ -0,0 +1,5 @@
++import test from 'node:test';import assert from 'node:assert/strict';import {resolvePublicAddresses} from './ssrf';
++const policy={ranges:['198.18.0.0/15','2001:2::/48'],hosts:['cbr.ru']};
++const resolved=(...ips:string[])=>async()=>ips.map(address=>({address,family:address.includes(':')?6:4}));
++test('trusted public hostname accepts only its declared exact FakeDNS ranges',async()=>{assert.ok(await resolvePublicAddresses('www.cbr.ru',resolved('198.19.1.2'),policy));assert.ok(await resolvePublicAddresses('cbr.ru',resolved('2001:2::20'),policy));});
++test('FakeDNS never permits literals, unapproved hosts, mixed private answers or broad ranges',async()=>{for(const host of ['198.18.0.1','2001:2::1','cbr.ru.evil.example'])assert.equal(await resolvePublicAddresses(host,resolved('198.18.0.1'),policy),null);assert.equal(await resolvePublicAddresses('cbr.ru',resolved('198.18.0.1','127.0.0.1'),policy),null);assert.equal(await resolvePublicAddresses('cbr.ru',resolved('10.0.0.1'),{...policy,ranges:['10.0.0.0/8']}),null);assert.equal(await resolvePublicAddresses('cbr.ru',resolved('198.18.0.1'),{...policy,ranges:['198.0.0.0/8']}),null);assert.equal(await resolvePublicAddresses('cbr.ru',resolved('2001:2:1::1'),policy),null);});
+diff --git a/apps/playwright-service-ts/helpers/native-security.spec.ts b/apps/playwright-service-ts/helpers/native-security.spec.ts
+new file mode 100644
+index 0000000..9d90e56
+--- /dev/null
++++ b/apps/playwright-service-ts/helpers/native-security.spec.ts
+@@ -0,0 +1,8 @@
++import {test} from 'node:test';
++import assert from 'node:assert/strict';
++import {readFileSync} from 'node:fs';
++const source=readFileSync(new URL('../api.ts',import.meta.url),'utf8');
++test('native renderer retains Chromium sandbox',()=>{assert.match(source,/chromiumSandbox:\s*true/);assert.doesNotMatch(source,/["']--(?:no-sandbox|disable-setuid-sandbox|no-zygote)["']/);});
++test('native renderer binds the declared private host',()=>{assert.match(source,/app\.listen\(port,\s*process\.env\.HOST\s*\|\|\s*['"]127\.0\.0\.1['"]/);});
++
++test('renderer owns bounded SIGTERM shutdown',()=>{assert.equal(source.includes('handleSIGTERM: false'),true);assert.equal(source.includes("process.on('SIGTERM'"),true);});
