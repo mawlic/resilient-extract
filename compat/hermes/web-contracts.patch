@@ -88,7 +88,7 @@ index 77a4ab227c..b7312750ff 100644
 +@pytest.mark.parametrize("status", [404, 410])
 +@pytest.mark.parametrize("status_key", ["statusCode", "status_code"])
 +def test_firecrawl_scrape_does_not_accept_http_not_found_body(monkeypatch, status, status_key):
-+    import utils.url_safety as url_safety
++    from utils import url_safety
 +    from unittest.mock import AsyncMock
 +    monkeypatch.setattr(url_safety, "async_is_safe_url", AsyncMock(return_value=True))
 +    import plugins.web.firecrawl.provider as firecrawl_provider
@@ -112,7 +112,7 @@ index 77a4ab227c..b7312750ff 100644
 +
 +
 +def test_firecrawl_200_article_about_404_is_still_content(monkeypatch):
-+    import utils.url_safety as url_safety
++    from utils import url_safety
 +    from unittest.mock import AsyncMock
 +    monkeypatch.setattr(url_safety, "async_is_safe_url", AsyncMock(return_value=True))
 +    import plugins.web.firecrawl.provider as firecrawl_provider
@@ -1661,7 +1661,7 @@ index 0000000000..8a4f9ed5e1
 --- /dev/null
 +++ b/tests/plugins/web/test_firecrawl_native_rest.py
 @@ -0,0 +1,12 @@
-+import plugins.web.firecrawl.provider as provider
++from plugins.web.firecrawl import provider
 +
 +def test_unauthenticated_selfhost_uses_minimal_rest_contract(monkeypatch):
 +    monkeypatch.setattr(provider,'_env',lambda key:{'FIRECRAWL_API_URL':'http://127.0.0.1:3002'}.get(key,''))
@@ -2291,7 +2291,7 @@ index 0000000000..a429623f8c
 +
 +@pytest.mark.asyncio
 +async def test_redirected_provider_row_keeps_requested_identity(extract_env, monkeypatch):
-+    import utils.url_safety as url_safety
++    from utils import url_safety
 +    from unittest.mock import AsyncMock
 +    monkeypatch.setattr(url_safety, "async_is_safe_url", AsyncMock(return_value=True))
 +    requested = "https://example.org/old"
