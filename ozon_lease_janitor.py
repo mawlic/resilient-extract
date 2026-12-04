@@ -5,13 +5,19 @@ Returns nonzero while any lease remains; never closes arbitrary browser targets.
 """
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from provider import RegionalBrowserAdapter, AuthenticatedOzonAdapter
 
 
 def sweep(*, lease_dir=None, runner=None, local=False, authenticated=False):
     if authenticated:
         return AuthenticatedOzonAdapter(lease_dir=lease_dir, runner=runner).sweep_leases()
-    return RegionalBrowserAdapter(host="toa@rpi5", lease_dir=lease_dir,
+    host = os.environ.get("HERMES_OZON_REMOTE_HOST", "")
+    if not local and not host:
+        root = Path(lease_dir or Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")) / "state/ozon-browser-leases")
+        return {"failed": 1 if root.is_symlink() else len(list(root.glob("*.json")))}
+    return RegionalBrowserAdapter(host=host, lease_dir=lease_dir,
                                   runner=runner, local=local).sweep_leases()
 
 

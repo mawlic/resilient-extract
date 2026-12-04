@@ -238,9 +238,16 @@ class RegionalFetchAdapter:
 class RegionalBrowserAdapter:
     """Ozon-only client for a fixed loopback CDP; local KZ or legacy SSH route."""
 
-    def __init__(self, *, host: str, runner=None, lease_dir=None, local=False) -> None:
-        if host != "toa@rpi5":
-            raise ValueError("Regional browser target must be toa@rpi5")
+    _uses_ssh = True
+
+    def __init__(self, *, host: str = "", runner=None, lease_dir=None, local=False) -> None:
+        self._host = ""
+        if self._uses_ssh and not local:
+            configured = os.environ.get("HERMES_OZON_REMOTE_HOST", "")
+            safe_host = r"(?:[A-Za-z_][A-Za-z0-9_-]{0,31}@)?[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?"
+            if not configured or host != configured or not re.fullmatch(safe_host, host):
+                raise ValueError("Regional browser requires its exact configured SSH target")
+            self._host = host
         self._local = local
         self._authenticated = False
         self._route = "kz-local-ozon-cdp" if local else "regional-ozon-cdp"
@@ -256,7 +263,7 @@ class RegionalBrowserAdapter:
             return [(os.environ.get("LOCAL_BROWSER_NODE") or shutil.which("node") or "node"), "-e", script]
         return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                 "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=5",
-                "-o", "ConnectionAttempts=1", "toa@rpi5",
+                "-o", "ConnectionAttempts=1", self._host,
                 shlex.join(["/usr/bin/node", "-e", script])]
 
     def _input(self, **fields):
@@ -411,11 +418,13 @@ class RegionalBrowserAdapter:
 
 
 class AuthenticatedOzonAdapter(RegionalBrowserAdapter):
-    """Read-only Ozon tab in the persistent signed-in KZ browser, never cookie-copying."""
+    """Read-only Ozon tab in the persistent signed-in browser, never cookie-copying."""
+
+    _uses_ssh = False
 
     def __init__(self, *, runner=None, lease_dir=None):
         root = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
-        super().__init__(host="toa@rpi5", runner=runner, local=False,
+        super().__init__(host="", runner=runner, local=False,
                          lease_dir=lease_dir or root / "state" / "ozon-auth-browser-leases")
         self._authenticated = True
         self._route = "kz-auth-ozon-cdp"
@@ -1600,7 +1609,7 @@ class ResilientExtractProvider(WebSearchProvider):
         ephemeral = (self._regional_browser_adapter if isinstance(
             self._regional_browser_adapter, EphemeralOzonAdapter) else
             EphemeralOzonAdapter() if self._regional_browser_adapter is None
-            and self._regional_browser_host == "toa@rpi5" else None)
+            and self._regional_browser_host == "local" else None)
         if _is_ozon_browser_url(url) and ephemeral is not None:
             attempted.append("regional-browser")
             try:
@@ -1694,7 +1703,7 @@ class ResilientExtractProvider(WebSearchProvider):
         item: Dict[str, Any] = {"url": url, "title": "", "content": "",
                                 "error": "Authenticated browser route unavailable"}
         if ozon:
-            if self._regional_browser_host == "toa@rpi5" or self._regional_browser_adapter is not None:
+            if self._regional_browser_host == "local" or self._regional_browser_adapter is not None:
                 adapter = self._regional_browser_adapter or AuthenticatedOzonAdapter()
                 try:
                     rows = await asyncio.to_thread(adapter.extract_many, [url])
@@ -1795,7 +1804,7 @@ class ResilientExtractProvider(WebSearchProvider):
         preferred_failures: Dict[int, Dict[str, Any]] = {}
         ozon_first = [index for index, url in enumerate(urls)
                       if pending_results[index] is None and _is_ozon_browser_url(url)
-                      and (self._regional_browser_host == "toa@rpi5" or self._regional_browser_adapter)][:2]
+                      and (self._regional_browser_host == "local" or self._regional_browser_adapter)][:2]
         if ozon_first and _ozon_budget is not None:
             async with _ozon_budget["lock"]:
                 allowed = min(_ozon_budget["remaining"], len(ozon_first))

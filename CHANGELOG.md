@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+
+Removes the legacy operator-specific Ozon SSH target and routing sentinel. Use `regional_browser_host: local` for the local dedicated adapter. Optional SSH requires its exact configured `HERMES_OZON_REMOTE_HOST`; missing/mismatched/unsafe destinations fail closed. Unconfigured remote cleanup remains optional only with no pending leases. Native local/authenticated adapters do not use SSH.
+
 ## 2.0.0
 
 Consolidates reviewed unpublished extraction improvements and portable native deployment support: exact account attestation; protected cache/spill and redirect boundaries; bounded Reddit/text continuation; conservative page coverage; typed origin failures; configurable system Node/Playwright; free-safe defaults.

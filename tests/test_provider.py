@@ -875,14 +875,14 @@ def test_plugin_settings_enable_only_explicit_regional_and_free_routes(monkeypat
     monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"web": {"resilient_extract": {
         "primary_backend": "firecrawl", "secondary_backend": "local-browser",
         "tertiary_backend": "", "prefer_tertiary_domains": "ozon.ru,market.yandex.ru",
-        "regional_fetch_host": "toa@rpi5", "regional_fetch_domains": "cbr.ru,www.cbr.ru",
+        "regional_fetch_host": "fixture@fixture-host", "regional_fetch_domains": "cbr.ru,www.cbr.ru",
         "max_keyless_fallbacks_per_call": 5, "max_browser_fallbacks_per_call": 0,
     }}})
     settings = load_plugin_settings()
     assert settings["tertiary_backend"] == ""
     assert settings["prefer_tertiary_domains"] == ["ozon.ru", "market.yandex.ru"]
     assert settings["regional_fetch_domains"] == ["cbr.ru", "www.cbr.ru"]
-    assert settings["regional_fetch_host"] == "toa@rpi5"
+    assert settings["regional_fetch_host"] == "fixture@fixture-host"
     assert settings["max_keyless_fallbacks_per_call"] == 5
 
 
@@ -1885,7 +1885,7 @@ def test_regional_route_fetches_cbr_article_via_fixed_readonly_ssh_without_other
             stderr=b'')
 
     url = "https://cbr.ru/press/event/?id=32894"
-    regional = RegionalFetchAdapter(host="toa@rpi5", runner=runner)
+    regional = RegionalFetchAdapter(host="fixture@fixture-host", runner=runner)
 
     class Forbidden:
         async def extract(self, urls, **_kwargs):
@@ -1901,7 +1901,7 @@ def test_regional_route_fetches_cbr_article_via_fixed_readonly_ssh_without_other
     assert result["attempted_backends"] == ["regional-fetch"]
     assert "Official press release body" in result["content"]
     command, kwargs = commands[-1]
-    assert command[0] == "ssh" and command[-2] == "toa@rpi5"
+    assert command[0] == "ssh" and command[-2] == "fixture@fixture-host"
     assert "StrictHostKeyChecking=yes" in command
     assert "ClearAllForwardings=yes" in command
     assert shlex.split(command[-1])[:2] == ["/usr/bin/curl", "-q"]
@@ -1914,7 +1914,7 @@ def test_regional_route_rejects_non_allowlisted_hosts_before_ssh():
     def forbidden(*_args, **_kwargs):
         raise AssertionError("non-allowlisted host must not reach SSH")
 
-    adapter = RegionalFetchAdapter(host="toa@rpi5", runner=forbidden)
+    adapter = RegionalFetchAdapter(host="fixture@fixture-host", runner=forbidden)
     for url in ["http://cbr.ru/press/event/", "https://cbr.ru.evil.test/",
                 "https://127.0.0.1/private", "https://user@cbr.ru/press/event/",
                 "https://cbr.ru:bad/press/event/"]:
@@ -1930,7 +1930,7 @@ def test_regional_route_refuses_private_remote_dns_before_curl():
         return subprocess.CompletedProcess(command, 0, stdout=b'127.0.0.1 STREAM cbr.ru\n', stderr=b'')
 
     url = "https://cbr.ru/press/event/?id=32894"
-    result = RegionalFetchAdapter(host="toa@rpi5", runner=runner).extract_many([url])[url]
+    result = RegionalFetchAdapter(host="fixture@fixture-host", runner=runner).extract_many([url])[url]
     assert result["error"] == "Regional fetch refused unsafe DNS destination"
     assert len(commands) == 1 and "getent" in commands[0][-1]
 
@@ -1945,7 +1945,7 @@ def test_regional_html_limit_is_explicitly_partial_not_full():
         return subprocess.CompletedProcess(command, 0, stdout=html, stderr=b'')
 
     url = "https://cbr.ru/press/event/?id=32894"
-    item = RegionalFetchAdapter(host="toa@rpi5", runner=runner).extract_many([url])[url]
+    item = RegionalFetchAdapter(host="fixture@fixture-host", runner=runner).extract_many([url])[url]
     assert item["partial"] is True
     assert item["metadata"]["coverage"] == "regional_visible_text_truncated"
     assert len(item["content"]) == 100000
@@ -2363,7 +2363,7 @@ def test_auth_required_ozon_uses_signed_in_route_only():
             return [{"url": urls[0], "content": "anonymous"}]
     url = "https://www.ozon.ru/product/sku-2732119014/"
     row = asyncio.run(ResilientExtractProvider(primary_provider=Public(),
-        regional_browser_host="toa@rpi5", regional_browser_adapter=Regional(),
+        regional_browser_host="local", regional_browser_adapter=Regional(),
         authenticated_extract_domains=["ozon.ru"]).extract([url]))[0]
     assert calls == ["authenticated-ozon"]
     assert row["content"] == "Signed-in product"
@@ -2631,7 +2631,7 @@ def test_auth_required_ozon_failure_tickets_then_marks_anonymous_fallback(tmp_pa
             return [{"url": urls[0], "content": "anonymous"}]
     url = "https://www.ozon.ru/product/sku-2732119014/"
     row = asyncio.run(ResilientExtractProvider(primary_provider=Public(),
-        regional_browser_host="toa@rpi5", regional_browser_adapter=Regional(),
+        regional_browser_host="local", regional_browser_adapter=Regional(),
         authenticated_extract_domains=["ozon.ru"],
         human_action_notifier=outbox.enqueue).extract([url]))[0]
     assert calls == ["authenticated-ozon", "public"]

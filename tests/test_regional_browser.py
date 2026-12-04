@@ -62,7 +62,7 @@ def test_ozon_browser_first_without_touching_other_domains_or_backend():
     ozon = "https://www.ozon.ru/product/sku-123/"
     other = "https://ozon.ru.evil.test/product/"
     provider = ResilientExtractProvider(primary_provider=primary,
-        regional_browser_host="toa@rpi5", regional_browser_adapter=regional,
+        regional_browser_host="local", regional_browser_adapter=regional,
         max_browser_fallbacks_per_call=0)
     rows = asyncio.run(provider.extract([ozon, other]))
     assert regional.calls == [ozon]
@@ -75,7 +75,7 @@ def test_large_batch_only_uses_bounded_regional_browser_attempts():
     regional, primary = Regional(), StubBackend("firecrawl")
     urls = [f"https://ozon.ru/product/{i}/" for i in range(8)]
     provider = ResilientExtractProvider(primary_provider=primary,
-        regional_browser_host="toa@rpi5", regional_browser_adapter=regional,
+        regional_browser_host="local", regional_browser_adapter=regional,
         max_browser_fallbacks_per_call=0)
     rows = asyncio.run(provider.extract(urls))
     assert regional.calls == urls[:2]
@@ -92,7 +92,7 @@ def test_regional_browser_failure_falls_through_local_firecrawl_brightdata():
     provider = ResilientExtractProvider(primary_provider=local, primary_backend="local-browser",
         secondary_provider=firecrawl, secondary_backend="firecrawl",
         tertiary_provider=brightdata, tertiary_backend="brightdata-unlocker",
-        regional_browser_host="toa@rpi5", regional_browser_adapter=regional,
+        regional_browser_host="local", regional_browser_adapter=regional,
         brightdata_balance_checker=lambda: True,
         max_browser_fallbacks_per_call=0)
     row = asyncio.run(provider.extract([url]))[0]
@@ -111,7 +111,7 @@ def test_regional_browser_failure_falls_through_local_firecrawl_brightdata():
 ])
 def test_adapter_refuses_malformed_or_non_ozon_before_ssh(url):
     from provider import RegionalBrowserAdapter
-    adapter = RegionalBrowserAdapter(host="toa@rpi5", runner=lambda *_args, **_kwargs: pytest.fail("SSH called"))
+    adapter = RegionalBrowserAdapter(host="fixture@fixture-host", runner=lambda *_args, **_kwargs: pytest.fail("SSH called"))
     assert adapter.extract_many([url])[url]["error"] == "Regional browser refused URL"
 
 
@@ -128,12 +128,12 @@ def test_adapter_uses_fixed_ssh_local_cdp_and_bounded_json_output():
             "url": url, "title": "GMKtec", "content": "mini PC", "status": 200,
         }).encode(), stderr=b"")
 
-    result = RegionalBrowserAdapter(host="toa@rpi5", runner=runner).extract_many([url])[url]
+    result = RegionalBrowserAdapter(host="fixture@fixture-host", runner=runner).extract_many([url])[url]
     assert result["backend_used"] == "regional-browser"
     assert result["metadata"]["route"] == "regional-ozon-cdp"
     assert result["content"] == "mini PC"
     command, options = calls[0]
-    assert command[:2] == ["ssh", "-T"] and command[-2] == "toa@rpi5"
+    assert command[:2] == ["ssh", "-T"] and command[-2] == "fixture@fixture-host"
     assert "ClearAllForwardings=yes" in command
     assert "StrictHostKeyChecking=yes" in command
     remote = shlex.split(command[-1])
@@ -157,7 +157,7 @@ def test_kz_local_adapter_uses_kz_node_and_own_cdp_without_ssh(tmp_path):
             "url": url, "title": "GMKtec", "content": "mini PC", "status": 200,
         }).encode(), stderr=b"")
 
-    adapter = RegionalBrowserAdapter(host="toa@rpi5", local=True, runner=runner,
+    adapter = RegionalBrowserAdapter(host="fixture@fixture-host", local=True, runner=runner,
                                      lease_dir=tmp_path / "kz-leases")
     row = adapter.extract_many([url])[url]
     assert row["backend_used"] == "regional-browser"
@@ -183,7 +183,7 @@ def test_kz_ozon_redirect_survives_core_result_alignment(tmp_path):
             "status": 200,
         }).encode(), stderr=b"")
 
-    adapter = RegionalBrowserAdapter(host="toa@rpi5", local=True, runner=runner,
+    adapter = RegionalBrowserAdapter(host="fixture@fixture-host", local=True, runner=runner,
                                      lease_dir=tmp_path / "leases")
     row = adapter.extract_many([requested])[requested]
     aligned = _align_extract_results([requested], [row])[0]
@@ -328,7 +328,7 @@ def test_kz_ozon_redirect_to_different_product_is_not_attributed(tmp_path):
             "url": other, "title": "Other product", "content": "Other product", "status": 200,
         }).encode(), stderr=b"")
 
-    adapter = RegionalBrowserAdapter(host="toa@rpi5", local=True, runner=runner,
+    adapter = RegionalBrowserAdapter(host="fixture@fixture-host", local=True, runner=runner,
                                      lease_dir=tmp_path / "leases")
     assert adapter.extract_many([requested])[requested]["error"]
 
@@ -344,7 +344,7 @@ def test_default_ozon_route_avoids_persistent_cdp(monkeypatch):
     monkeypatch.setattr(module, "RegionalBrowserAdapter", lambda **kwargs: pytest.fail("persistent CDP chosen"))
     url = "https://www.ozon.ru/product/gmktec-2732119014/"
     row = asyncio.run(ResilientExtractProvider(primary_provider=StubBackend("firecrawl"),
-                                                 regional_browser_host="toa@rpi5").extract([url]))[0]
+                                                 regional_browser_host="local").extract([url]))[0]
     assert row["backend_used"] == "regional-browser"
     assert used == [{}]
 
@@ -361,7 +361,7 @@ def test_default_ozon_route_selects_own_disposable_kz_browser(monkeypatch):
     monkeypatch.setattr(module, "EphemeralOzonAdapter", factory)
     url = "https://www.ozon.ru/product/gmktec-123/"
     provider = ResilientExtractProvider(primary_provider=StubBackend("firecrawl"),
-                                        regional_browser_host="toa@rpi5")
+                                        regional_browser_host="local")
     row = asyncio.run(provider.extract([url]))[0]
     assert row["backend_used"] == "regional-browser"
     assert used == [{}]
@@ -381,7 +381,7 @@ def test_adapter_rejects_unsafe_or_unusable_remote_response(payload):
         if json.loads(_kwargs["input"]).get("action") == "cleanup":
             return subprocess.CompletedProcess(command, 0, stdout=b'{"closed":true}', stderr=b"")
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload).encode(), stderr=b"")
-    assert RegionalBrowserAdapter(host="toa@rpi5", runner=runner).extract_many([url])[url]["error"]
+    assert RegionalBrowserAdapter(host="fixture@fixture-host", runner=runner).extract_many([url])[url]["error"]
 
 
 def test_adapter_rejects_oversized_or_timeout_response():
@@ -396,7 +396,7 @@ def test_adapter_rejects_oversized_or_timeout_response():
             return subprocess.CompletedProcess(command, 0, stdout=b'{"closed":true}', stderr=b"")
         raise subprocess.TimeoutExpired(command, 24)
     for runner in (huge, timedout):
-        assert RegionalBrowserAdapter(host="toa@rpi5", runner=runner).extract_many([url])[url]["error"]
+        assert RegionalBrowserAdapter(host="fixture@fixture-host", runner=runner).extract_many([url])[url]["error"]
 
 
 @pytest.mark.parametrize("code", ["captcha_or_connection", "connection_failed"])
@@ -407,7 +407,7 @@ def test_remote_failure_code_is_classified_for_fallback(code):
         if json.loads(_kwargs["input"]).get("action") == "cleanup":
             return subprocess.CompletedProcess(command, 0, stdout=b'{"closed":true}', stderr=b"")
         return subprocess.CompletedProcess(command, 1, stdout=json.dumps({"error": code}).encode(), stderr=b"")
-    item = RegionalBrowserAdapter(host="toa@rpi5", runner=runner).extract_many([url])[url]
+    item = RegionalBrowserAdapter(host="fixture@fixture-host", runner=runner).extract_many([url])[url]
     assert code in item["error"]
 
 
@@ -415,7 +415,7 @@ def test_authenticated_domain_config_accepts_comma_separated_names(monkeypatch):
     config = sys.modules.setdefault("hermes_cli.config", types.ModuleType("hermes_cli.config"))
     monkeypatch.setattr(config, "load_config", lambda: {"web": {
         "authenticated_extract_domains": "ozon.ru,google.com,market.yandex.ru",
-        "resilient_extract": {"regional_fetch_host": "toa@rpi5"}}}, raising=False)
+        "resilient_extract": {"regional_fetch_host": "fixture@fixture-host"}}}, raising=False)
     assert load_plugin_settings()["authenticated_extract_domains"] == [
         "ozon.ru", "google.com", "market.yandex.ru"]
 
@@ -423,9 +423,9 @@ def test_authenticated_domain_config_accepts_comma_separated_names(monkeypatch):
 def test_regional_browser_host_uses_existing_regional_fetch_host_setting(monkeypatch):
     config = sys.modules.setdefault("hermes_cli.config", types.ModuleType("hermes_cli.config"))
     monkeypatch.setattr(config, "load_config", lambda: {"web": {"resilient_extract": {
-        "regional_fetch_host": "toa@rpi5", "regional_fetch_domains": "cbr.ru,www.cbr.ru",
+        "regional_fetch_host": "fixture@fixture-host", "regional_fetch_domains": "cbr.ru,www.cbr.ru",
     }}}, raising=False)
-    assert load_plugin_settings()["regional_browser_host"] == "toa@rpi5"
+    assert load_plugin_settings()["regional_browser_host"] == "fixture@fixture-host"
 
 
 def test_timeout_closes_only_reported_owned_target_and_keeps_failed_cleanup_for_retry(tmp_path):
@@ -448,7 +448,7 @@ def test_timeout_closes_only_reported_owned_target_and_keeps_failed_cleanup_for_
         raise subprocess.TimeoutExpired(command, 0.01,
                                         stderr=("OZON_TARGET:" + owned + "\n").encode())
 
-    adapter = RegionalBrowserAdapter(host="toa@rpi5", runner=runner, lease_dir=tmp_path)
+    adapter = RegionalBrowserAdapter(host="fixture@fixture-host", runner=runner, lease_dir=tmp_path)
     assert "TimeoutExpired" in adapter.extract_many([url])[url]["error"]
     assert tabs == {owned, unrelated}
     assert len(attempts) == 2, "a bounded immediate follow-up must precede durable retry"
@@ -470,7 +470,7 @@ def test_transient_cleanup_failure_is_retried_immediately(tmp_path):
                 raise OSError("CDP briefly unavailable")
             return subprocess.CompletedProcess(command, 0, stdout=b'{"closed":true}', stderr=b"")
         raise subprocess.TimeoutExpired(command, 0.01, stderr=b'OZON_TARGET:' + b'A' * 32 + b'\n')
-    adapter = RegionalBrowserAdapter(host="toa@rpi5", runner=runner, lease_dir=tmp_path)
+    adapter = RegionalBrowserAdapter(host="fixture@fixture-host", runner=runner, lease_dir=tmp_path)
     assert "TimeoutExpired" in adapter.extract_many([url])[url]["error"]
     assert len(attempts) == 2
     assert not list(tmp_path.glob("*.json"))
@@ -499,7 +499,7 @@ def test_concurrent_calls_are_serialized(tmp_path):
             "url": url, "title": "Ozon", "content": "Product", "status": 200,
         }).encode(), stderr=b"")
     guard = threading.Lock()
-    adapter = RegionalBrowserAdapter(host="toa@rpi5", runner=runner, lease_dir=tmp_path)
+    adapter = RegionalBrowserAdapter(host="fixture@fixture-host", runner=runner, lease_dir=tmp_path)
     def invoke():
         gate.wait()
         adapter.extract_many([url])
@@ -520,7 +520,7 @@ def test_unresolved_lease_blocks_new_navigation(tmp_path):
         requests.append(request)
         raise OSError("cleanup unavailable")
     url = "https://ozon.ru/product/1/"
-    item = RegionalBrowserAdapter(host="toa@rpi5", runner=runner, lease_dir=tmp_path).extract_many([url])[url]
+    item = RegionalBrowserAdapter(host="fixture@fixture-host", runner=runner, lease_dir=tmp_path).extract_many([url])[url]
     assert item["error"] == "Regional browser pending tab cleanup"
     assert requests == [{"action": "cleanup", "lease": token, "targetId": "A" * 32}]
     assert (tmp_path / f"{token}.json").exists()
@@ -583,7 +583,7 @@ def test_local_parent_persists_exact_context_id_on_timeout(tmp_path):
                 raise OSError("temporarily unavailable")
             return subprocess.CompletedProcess(command, 0, stdout=b'{"closed":true}', stderr=b"")
         raise subprocess.TimeoutExpired(command, 0.01, stderr=b'OZON_CONTEXT:' + b'A' * 32 + b'\n')
-    adapter = RegionalBrowserAdapter(host="toa@rpi5", runner=runner, lease_dir=tmp_path, local=True)
+    adapter = RegionalBrowserAdapter(host="fixture@fixture-host", runner=runner, lease_dir=tmp_path, local=True)
     assert "TimeoutExpired" in adapter.extract_many(["https://ozon.ru/"])["https://ozon.ru/"]["error"]
     files = list(tmp_path.glob("*.json"))
     assert len(files) == 1
@@ -591,3 +591,34 @@ def test_local_parent_persists_exact_context_id_on_timeout(tmp_path):
     assert all(row.get("contextId") == "A" * 32 and "targetId" not in row for row in lease_ids)
     assert adapter.sweep_leases() == {"failed": 0}
     assert not list(tmp_path.glob("*.json"))
+
+
+def test_remote_adapter_uses_explicit_operator_host(monkeypatch):
+    from provider import RegionalBrowserAdapter
+    monkeypatch.setenv("HERMES_OZON_REMOTE_HOST", "fixture@fixture-host")
+    adapter = RegionalBrowserAdapter(host="fixture@fixture-host")
+    assert adapter._command()[-2] == "fixture@fixture-host"
+
+
+def test_remote_adapter_rejects_missing_or_different_opt_in(monkeypatch):
+    from provider import RegionalBrowserAdapter
+    monkeypatch.delenv("HERMES_OZON_REMOTE_HOST", raising=False)
+    with pytest.raises(ValueError):
+        RegionalBrowserAdapter(host="fixture@fixture-host")
+    monkeypatch.setenv("HERMES_OZON_REMOTE_HOST", "fixture@fixture-host")
+    with pytest.raises(ValueError):
+        RegionalBrowserAdapter(host="other@fixture-host")
+
+
+def test_unconfigured_remote_janitor_keeps_unknown_pending_leases(monkeypatch, tmp_path):
+    import ozon_lease_janitor
+    monkeypatch.delenv("HERMES_OZON_REMOTE_HOST", raising=False)
+    (tmp_path / "pending.json").write_text("{}")
+    assert ozon_lease_janitor.sweep(lease_dir=tmp_path) == {"failed": 1}
+    assert (tmp_path / "pending.json").exists()
+
+
+def test_unconfigured_remote_janitor_is_optional_when_empty(monkeypatch, tmp_path):
+    import ozon_lease_janitor
+    monkeypatch.delenv("HERMES_OZON_REMOTE_HOST", raising=False)
+    assert ozon_lease_janitor.sweep(lease_dir=tmp_path) == {"failed": 0}

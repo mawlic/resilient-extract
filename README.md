@@ -1,4 +1,4 @@
-# Resilient Extract 2.0
+# Resilient Extract 2.0.1
 
 A Hermes **URL-reading provider**, with an optional local-browser/search companion.
 Discovery, reading and interaction remain separate:
@@ -80,6 +80,7 @@ web:
     tertiary_backend: ""
     max_browser_fallbacks_per_call: 0
     max_keyless_fallbacks_per_call: 0
+    regional_browser_host: local  # explicit local dedicated-Ozon opt-in, never an SSH hop
     regional_fetch_host: ""
     regional_fetch_domains: []
     prefer_secondary_domains: [reddit.com, x.com, yandex.ru, ya.ru, ozon.ru, cbr.ru]
@@ -120,7 +121,7 @@ For an explicitly trusted FakeDNS router only, configure both core `security.fak
 
 The dedicated authenticated Ozon adapter uses the explicitly owned CDP9228 profile and exact-tab leases; a cleared public product is **not** account access. Failed attestation requires a durable sanitized outbox event before any explicitly anonymous public fallback. Configure your own `human_action_target` and `human_action_novnc_url` plus an independently owned dispatcher; no room IDs, production cron or notifications are installed by this repository.
 
-The optional disposable public adapter accepts only its five-cookie non-login seed schema. It never takes login cookies from the persistent profile. It needs an explicitly provisioned private anonymous seed and, for headed use, the appropriate display/Xauthority environment. `HERMES_OZON_CHROME`, `HERMES_OZON_PROXY` and `HERMES_OZON_PUBLIC_SEED` are deployment choices, not bundled state. Optional remote SSH adapters default off; sharing a router is not a new geographical exit.
+The optional disposable public adapter accepts only its five-cookie non-login seed schema. It never takes login cookies from the persistent profile. It needs an explicitly provisioned private anonymous seed and, for headed use, the appropriate display/Xauthority environment. `HERMES_OZON_CHROME`, `HERMES_OZON_PROXY` and `HERMES_OZON_PUBLIC_SEED` are deployment choices, not bundled state. Optional remote SSH adapters default off and require exact `HERMES_OZON_REMOTE_HOST` opt-in; local mode never needs an SSH identity. Sharing a router is not a new geographical exit.
 
 ## Tests and updates
 
