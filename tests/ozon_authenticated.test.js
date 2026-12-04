@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const auth = require('../ozon_authenticated.js');
 
-function fakeClient({signedIn=true, status=200, signedInSequence=null}={}) {
+function fakeClient({signedIn=true, status=200, signedInSequence=null, accountStatus=200}={}) {
   const calls=[];
   let handler;
   let page='about:blank',accountReads=0;
@@ -15,8 +15,8 @@ function fakeClient({signedIn=true, status=200, signedInSequence=null}={}) {
       if(method==='Target.attachToTarget') return {sessionId:'session'};
       if(method==='Page.getFrameTree') return {frameTree:{frame:{id:'main'}}};
       if(method==='Page.navigate') {page=params.url;
-        if(!page.includes('/my/')) await handler?.({method:'Network.responseReceived',
-          sessionId:'session',params:{type:'Document',frameId:'main',response:{status}}});
+        await handler?.({method:'Network.responseReceived',
+          sessionId:'session',params:{type:'Document',frameId:'main',response:{status:page.includes('/my/')?accountStatus:status}}});
         return {frameId:'main'}};
       if(method==='Runtime.evaluate') return {result:{value:page.includes('/my/')
         ? {url:'https://www.ozon.ru/ozonid',
@@ -162,4 +162,15 @@ test('request guard rejects writes and off-origin fetches',async()=>{
   await client.emit('Fetch.requestPaused',{requestId:'p2',request:{url:'https://evil.test/',method:'GET'},resourceType:'Document',frameId:'main'});
   assert.equal(calls.filter(c=>c.method==='Fetch.failRequest').length,2);
   assert.equal(calls.filter(c=>c.method==='Fetch.continueRequest').length,0);
+});
+
+
+test('blocked account transport is not an actionable login request',async()=>{
+  const {client,calls}=fakeClient({signedIn:false,accountStatus:403});
+  const result=await auth.run('https://www.ozon.ru/product/sku-2732119014/',
+    {client,lease:'4'.repeat(32),saveLease:async()=>{}});
+  assert.equal(result.error,'connection_failed');
+  assert.equal(result.human_action,undefined);
+  assert.equal(calls.filter(c=>c.method==='Page.navigate').length,1);
+  assert.equal(calls.filter(c=>c.method==='Target.closeTarget').length,1);
 });

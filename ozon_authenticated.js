@@ -80,6 +80,8 @@ async function run(url,{client,lease,saveLease=()=>{},clearLease=()=>{}}) {
       if(account?.signedIn||account?.challenge) break;
       if(attempt<4) await new Promise(r=>setTimeout(r,700));
     }
+    if(!account?.signedIn && !account?.challenge && lastStatus!==200)
+      return {error:'connection_failed'};
     if(!account?.signedIn) return {error:account?.challenge?'captcha':'login_required',
       human_action:account?.challenge?'captcha':'login_required'};
     lastStatus=0;

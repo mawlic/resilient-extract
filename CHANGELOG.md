@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.3
+
+Classifies a non-200 account page without a visible challenge as a technical connection failure, not a login request. Does not invent an actionable login ticket from a403/missing account control; exact-tab cleanup and genuine login/challenge behavior remain intact.
+
 ## 2.0.2
 
 Loads the explicit `regional_browser_host` setting, including an intentional empty value, before the legacy regional-fetch fallback. The published configuration now exercises the actual native local route.
