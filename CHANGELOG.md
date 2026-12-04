@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.2
+
+Loads the explicit `regional_browser_host` setting, including an intentional empty value, before the legacy regional-fetch fallback. The published configuration now exercises the actual native local route.
+
 ## 2.0.1
 
 Removes the legacy operator-specific Ozon SSH target and routing sentinel. Use `regional_browser_host: local` for the local dedicated adapter. Optional SSH requires its exact configured `HERMES_OZON_REMOTE_HOST`; missing/mismatched/unsafe destinations fail closed. Unconfigured remote cleanup remains optional only with no pending leases. Native local/authenticated adapters do not use SSH.

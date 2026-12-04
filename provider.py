@@ -620,7 +620,7 @@ def load_plugin_settings() -> Dict[str, Any]:
         "prefer_tertiary_domains": tertiary_domains,
         "regional_fetch_host": str(raw.get("regional_fetch_host") or "").strip(),
         "regional_fetch_domains": regional_domains,
-        "regional_browser_host": str(raw.get("regional_fetch_host") or "").strip(),
+        "regional_browser_host": str(raw.get("regional_browser_host", raw.get("regional_fetch_host")) or "").strip(),
         "max_keyless_fallbacks_per_call": max(0, min(free_limit, 5)),
         "per_url_timeout_seconds": max(1.0, min(per_url_timeout, 290.0)),
         "brightdata_stage_timeout_seconds": max(1.0, min(brightdata_stage_timeout, 120.0)),

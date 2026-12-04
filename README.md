@@ -1,4 +1,4 @@
-# Resilient Extract 2.0.1
+# Resilient Extract 2.0.2
 
 A Hermes **URL-reading provider**, with an optional local-browser/search companion.
 Discovery, reading and interaction remain separate:

@@ -622,3 +622,11 @@ def test_unconfigured_remote_janitor_is_optional_when_empty(monkeypatch, tmp_pat
     import ozon_lease_janitor
     monkeypatch.delenv("HERMES_OZON_REMOTE_HOST", raising=False)
     assert ozon_lease_janitor.sweep(lease_dir=tmp_path) == {"failed": 0}
+
+
+@pytest.mark.parametrize("explicit,fetch,expected", [("local", "", "local"), ("", "fixture@fixture-host", "")])
+def test_explicit_local_browser_route_is_loaded(monkeypatch, explicit, fetch, expected):
+    config = sys.modules.setdefault("hermes_cli.config", types.ModuleType("hermes_cli.config"))
+    monkeypatch.setattr(config, "load_config", lambda: {"web": {"resilient_extract": {
+        "regional_browser_host": explicit, "regional_fetch_host": fetch}}}, raising=False)
+    assert load_plugin_settings()["regional_browser_host"] == expected
