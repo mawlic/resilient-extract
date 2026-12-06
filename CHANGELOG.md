@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.4
+
+Allows the authenticated Ozon adapter to use the existing assistant-owned Chrome through an explicit validated loopback CDP endpoint. Preserves the legacy endpoint default and exact-tab ownership.
+
 ## 2.0.3
 
 Classifies a non-200 account page without a visible challenge as a technical connection failure, not a login request. Does not invent an actionable login ticket from a403/missing account control; exact-tab cleanup and genuine login/challenge behavior remain intact.

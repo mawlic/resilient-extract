@@ -4,7 +4,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {allowed, allowedResource} = require('./ozon_remote.js');
-const ENDPOINT = 'http://127.0.0.1:9228';
+function cdpEndpoint(value = process.env.HERMES_OZON_CDP_URL || 'http://127.0.0.1:9228') {
+  let u;try {u=new URL(value)} catch (_) {throw Error('unsafe_cdp_endpoint')}
+  if(u.protocol!=='http:' || u.hostname!=='127.0.0.1' || !u.port ||
+     u.username || u.password || u.pathname!=='/' || u.search || u.hash)
+    throw Error('unsafe_cdp_endpoint');
+  return u.origin;
+}
+const ENDPOINT = cdpEndpoint();
 const LEASE_DIR = path.join(require('node:os').homedir(), '.browser-agent', 'ozon-auth-leases');
 const validLease = x => typeof x === 'string' && /^[0-9a-f]{32}$/.test(x);
 const validTarget = x => typeof x === 'string' && /^[0-9a-fA-F]{1,64}$/.test(x);
@@ -13,7 +20,7 @@ const marker = lease => 'about:blank#hermes-ozon-' + lease;
 async function connect() {
   const version = await (await fetch(ENDPOINT + '/json/version', {signal:AbortSignal.timeout(5000)})).json();
   const url = new URL(version.webSocketDebuggerUrl);
-  if (url.protocol !== 'ws:' || url.hostname !== '127.0.0.1' || url.port !== '9228' ||
+  if (url.protocol !== 'ws:' || url.hostname !== '127.0.0.1' || url.port !== new URL(ENDPOINT).port ||
       !url.pathname.startsWith('/devtools/browser/')) throw Error('unsafe_cdp_endpoint');
   const ws = new WebSocket(url.href);
   await new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(Error('cdp_timeout')),5000);
@@ -155,7 +162,7 @@ function saveLease(lease,target) {
   const fd=fs.openSync(file,'wx',0o600);
   try{fs.writeSync(fd,JSON.stringify({lease,targetId:target}));fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
 }
-module.exports={run,cleanup,requestAllowed};
+module.exports={run,cleanup,requestAllowed,cdpEndpoint};
 if(!module.parent){
   (async()=>{let client;try{
     const input=JSON.parse(fs.readFileSync(0,'utf8'));
