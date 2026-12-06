@@ -1,4 +1,4 @@
-# Resilient Extract 2.0.3
+# Resilient Extract 2.0.4
 
 A Hermes **URL-reading provider**, with an optional local-browser/search companion.
 Discovery, reading and interaction remain separate:
@@ -119,7 +119,7 @@ For an explicitly trusted FakeDNS router only, configure both core `security.fak
 
 ## Ozon and optional host adapters
 
-The dedicated authenticated Ozon adapter uses the explicitly owned CDP9228 profile and exact-tab leases; a cleared public product is **not** account access. Failed attestation requires a durable sanitized outbox event before any explicitly anonymous public fallback. Configure your own `human_action_target` and `human_action_novnc_url` plus an independently owned dispatcher; no room IDs, production cron or notifications are installed by this repository.
+The authenticated Ozon adapter uses an explicitly owned loopback Chrome endpoint and exact-tab leases. Set `HERMES_OZON_CDP_URL=http://127.0.0.1:9224` to share the existing assistant browser; no second browser is required. The legacy default endpoint is `http://127.0.0.1:9228` for existing deployments, and the override accepts only a loopback HTTP origin with an explicit port; a cleared public product is **not** account access. Failed attestation requires a durable sanitized outbox event before any explicitly anonymous public fallback. Configure your own `human_action_target` and `human_action_novnc_url` plus an independently owned dispatcher; no room IDs, production cron or notifications are installed by this repository.
 
 The optional disposable public adapter accepts only its five-cookie non-login seed schema. It never takes login cookies from the persistent profile. It needs an explicitly provisioned private anonymous seed and, for headed use, the appropriate display/Xauthority environment. `HERMES_OZON_CHROME`, `HERMES_OZON_PROXY` and `HERMES_OZON_PUBLIC_SEED` are deployment choices, not bundled state. Optional remote SSH adapters default off and require exact `HERMES_OZON_REMOTE_HOST` opt-in; local mode never needs an SSH identity. Sharing a router is not a new geographical exit.
 
