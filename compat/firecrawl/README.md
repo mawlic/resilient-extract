@@ -1,6 +1,6 @@
 # Optional native Firecrawl patch queue
 
-This patch is for the tested upstream Firecrawl v2.11.895 cohort, not an instruction to freeze upgrades. Upstream Firecrawl's documented quickstart is Compose; native systemd lifecycle/security integration is operator-maintained.
+The maintained native Firecrawl series and update instructions are in [the Firecrawl patch registry](https://github.com/mawlic/firecrawl-runtime) (maintainer access). The [immutable public compatibility snapshot](https://github.com/mawlic/resilient-extract/blob/4835f832ff19028d7987de64e7cbee4886bfc730/compat/firecrawl/native-runtime.patch) is for the tested upstream Firecrawl v2.11.895 cohort, not an instruction to freeze upgrades. Upstream Firecrawl's documented quickstart is Compose; native systemd lifecycle/security integration is operator-maintained.
 
 The patch retains native Chromium sandboxing, private listeners, API-only heap budgeting, bounded self-hosted inline admission with response-disconnect cancellation, renderer SIGTERM shutdown and opt-in narrow FakeDNS. Build against the selected upstream lockfiles, run its regression tests and a real queued scrape before promotion. The API/renderer have separate anonymous state; no assistant profile is mounted into them.
 

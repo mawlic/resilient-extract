@@ -17,13 +17,11 @@ The local browser and Firecrawl renderer are different browser contexts. Never p
 - Per-URL backend/attempt provenance, terminal origin errors, conservative full/partial/unverified coverage.
 - Exact opt-in router FakeDNS ranges, not blanket private-network access.
 - Managed/billable browser fallback and keyless recovery default to **zero**; paid adapters are optional code, not part of the default chain.
-- Reviewed current-Hermes and native-Firecrawl patch queues in `compat/`.
+
 
 ## Compatibility
 
-The enhanced contracts were tested against Hermes source `a6d60eda2aa6d0bf59189a79647ca8e35600a141`.
-This is a **test fixture/provenance reference**, not an instruction to freeze a deployment on that commit.
-On a newer Hermes, inspect whether the contracts already exist, then review/rebase the small compatibility patch and rerun tests. Do not overwrite a newer core with old files.
+This repository owns the extraction provider, the optional local-browser companion, and their installation and tests. The maintained Hermes core and native Firecrawl patch series are separate from this plugin; see [Hermes core compatibility](compat/hermes/README.md) and [native Firecrawl compatibility](compat/firecrawl/README.md).
 
 The current native interaction tool is `browser_exec`, backed by the free local browser-harness engine. This is not Browser Use Cloud. Older optional `BrowserFallbackAdapter` code uses a previous Hermes surface and is not enabled or certified for the current core.
 
@@ -42,14 +40,7 @@ export HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 export HERMES_REPO="$HOME/.hermes/hermes-agent"
 ```
 
-Review the required core contracts first. On the documented test base:
-
-```bash
-git -C "$HERMES_REPO" apply --check "$RELEASE_DIR/compat/hermes/web-contracts.patch"
-git -C "$HERMES_REPO" apply "$RELEASE_DIR/compat/hermes/web-contracts.patch"
-```
-
-An already-applied patch makes forward `--check` fail; confirm with `git apply --reverse --check` before deciding it is missing. Never force a patch onto an incompatible core.
+Review the [required core contracts](compat/hermes/README.md) first. Use a compatible Hermes release or the maintained core series. The pinned legacy fixture remains available for reproducible tests, not as an update to apply to an arbitrary installation.
 
 Install the standard local plugin directories (code only; existing config, Vault, profiles, cookies and state are not copied):
 
@@ -135,6 +126,6 @@ Run against the installed sibling layout (the browser outbox deliberately import
 git diff --check
 ```
 
-Use Hermes's installed **test** environment for these commands. CI provisions the compatible source test fixture, applies the contracts and runs every plugin shard. Core compatibility was separately exercised on all471 web tests; a clean clone outside the protected live Hermes home avoids test-guard metadata false positives without weakening that guard.
+Use Hermes's installed **test** environment for these commands. CI provisions an immutable legacy core fixture and runs every plugin shard. That fixture does not certify compatibility with newer Hermes releases. A clean clone outside the protected live Hermes home avoids test-guard metadata false positives without weakening that guard.
 
 After a code/config change, verify real installed `web_search` / `web_extract` and native `browser_exec` against actual pages, authentication, continuations and tab cleanup. Never restart a production gateway from its own session; target staging tests do not authorize gateway cutover. Upstream releases and dependency lockfiles advance through review, build, regression/live tests and controlled promotion; no unattended updater is added here.
