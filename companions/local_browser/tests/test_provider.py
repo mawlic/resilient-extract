@@ -11,9 +11,6 @@ from pathlib import Path
 
 import pytest
 
-sys.modules.setdefault('agent', types.ModuleType('agent'))
-sys.modules.setdefault('agent.web_search_provider', types.ModuleType('agent.web_search_provider'))
-sys.modules['agent.web_search_provider'].WebSearchProvider = type('WebSearchProvider', (), {})
 root = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('local_browser_provider', root/'provider.py')
 module = importlib.util.module_from_spec(spec)
@@ -23,8 +20,8 @@ Provider = module.LocalBrowserProvider
 
 @pytest.fixture(autouse=True)
 def isolate_worker_env(monkeypatch):
-    # Most provider tests stub agent.*; the real scoped child-env builder has
-    # independent core tests and is exercised in the live integration probe.
+    # Keep the actual Hermes package importable while worker tests use an
+    # isolated environment with no inherited browser configuration.
     monkeypatch.setattr(module, '_worker_env', lambda path: {'HERMES_WEB_TAB_LEASE': str(path)})
 
 
@@ -384,8 +381,6 @@ def test_protected_google_cloud_chunk_survives_core_tool_without_disk_spill(monk
         'content': 'C' * 12000, 'coverage': 'partial', 'partial': True,
         'text_offset': 0, 'text_total': 60000,
         'next_text_url': url + '#hermes-extract-offset=12000'})
-    monkeypatch.setitem(sys.modules, 'tools.file_operations',
-                        types.SimpleNamespace(_MAGIC_SIGNATURES=[]))
     monkeypatch.setattr(web_tools_truncate, '_store_full_text',
                         lambda *_: pytest.fail('Protected origin must not spill to disk'))
     row = Provider().extract([url])[0]

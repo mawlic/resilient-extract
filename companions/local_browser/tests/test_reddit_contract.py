@@ -1,14 +1,9 @@
-"""Standalone regression checks; run with python -m unittest discover -s tests -p test_reddit_contract.py."""
+"""Offline regression checks using the Hermes checkout on PYTHONPATH."""
 import importlib.util
-import sys
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.modules.setdefault('agent', types.ModuleType('agent'))
-sys.modules.setdefault('agent.web_search_provider', types.ModuleType('agent.web_search_provider'))
-setattr(sys.modules['agent.web_search_provider'], 'WebSearchProvider', type('WebSearchProvider', (), {}))
 spec = importlib.util.spec_from_file_location('reddit_local_provider', Path(__file__).resolve().parents[1] / 'provider.py')
 assert spec is not None and spec.loader is not None
 module = importlib.util.module_from_spec(spec)

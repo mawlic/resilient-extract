@@ -1,12 +1,7 @@
 import hashlib
 import importlib.util
-import sys
-import types
 from pathlib import Path
 
-sys.modules.setdefault('agent', types.ModuleType('agent'))
-sys.modules.setdefault('agent.web_search_provider', types.ModuleType('agent.web_search_provider'))
-setattr(sys.modules['agent.web_search_provider'], 'WebSearchProvider', type('WebSearchProvider', (), {}))
 spec = importlib.util.spec_from_file_location('x_local_provider', Path(__file__).resolve().parents[1] / 'provider.py')
 assert spec is not None and spec.loader is not None
 module = importlib.util.module_from_spec(spec)
