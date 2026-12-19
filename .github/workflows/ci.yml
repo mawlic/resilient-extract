@@ -31,8 +31,13 @@ jobs:
           git -C "$RUNNER_TEMP/hermes-core" remote add origin https://github.com/NousResearch/hermes-agent.git
           git -C "$RUNNER_TEMP/hermes-core" fetch --depth 1 origin a6d60eda2aa6d0bf59189a79647ca8e35600a141
           git -C "$RUNNER_TEMP/hermes-core" checkout --detach FETCH_HEAD
-          git -C "$RUNNER_TEMP/hermes-core" apply --check "$GITHUB_WORKSPACE/resilient_extract/compat/hermes/web-contracts.patch"
-          git -C "$RUNNER_TEMP/hermes-core" apply "$GITHUB_WORKSPACE/resilient_extract/compat/hermes/web-contracts.patch"
+          fixture="$RUNNER_TEMP/legacy-web-contracts.patch"
+          curl --fail --silent --show-error --location --max-time 60 \
+            --output "$fixture" \
+            https://raw.githubusercontent.com/mawlic/resilient-extract/4835f832ff19028d7987de64e7cbee4886bfc730/compat/hermes/web-contracts.patch
+          printf '%s  %s\n' 9764a86b1805ce9f44ab0e8564f21b7906008f1faa94104f450da333fadbc129 "$fixture" | sha256sum --check
+          git -C "$RUNNER_TEMP/hermes-core" apply --check "$fixture"
+          git -C "$RUNNER_TEMP/hermes-core" apply "$fixture"
           cd "$RUNNER_TEMP/hermes-core"
           source ./activate --test-extras=web
           printf 'TEST_PYTHON=%s\n' "$__HERMES_TEST_PYTHON" >> "$GITHUB_ENV"
