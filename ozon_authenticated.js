@@ -56,11 +56,55 @@ function requestAllowed(request,frameId,mainId,resourceType) {
   return allowedResource(request.url);
 }
 
-async function run(url,{client,lease,saveLease=()=>{},clearLease=()=>{}}) {
+// Owner-provisioned per-profile display marker. Never learn it from an arbitrary
+// first visit; no credentials, cookies or account text are stored by this worker.
+function profilePin(home, endpoint) {
+  if (!home || !path.isAbsolute(home)) return '';
+  try {
+    const state = path.join(home,'state');
+    if (!fs.lstatSync(state).isDirectory()) return '';
+    const file = path.join(state,`ozon-storefront-${new URL(endpoint).port}.sha256`);
+    const fd = fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) || st.size > 65) return '';
+      const value = fs.readFileSync(fd,'utf8').trim();
+      return /^[0-9a-f]{64}$/.test(value) ? value : '';
+    } finally { fs.closeSync(fd); }
+  } catch { return ''; }
+}
+
+// Executed inside an owned read-only tab. Only the marketplace cabinet can attest
+// a session; a public header, a cookie, or an Ozon ID redirect cannot.
+function storefront(doc, loc) {
+  const opening = (doc.title+' '+(doc.body?.innerText||'').slice(0,700)).toLowerCase();
+  if (/captcha|вы не робот|похоже, нет соединения|доступ ограничен/.test(opening))
+    return {challenge:true};
+  if (loc.origin !== 'https://www.ozon.ru' || !/^\/my\/main\/?$/.test(loc.pathname)) return {};
+  const text = selector => {
+    const el = doc.querySelector(selector);
+    return el?.getClientRects().length ? (el.innerText||'').trim().toLowerCase() : '';
+  };
+  // The number after the name is a changing notification badge.
+  const name = text('[data-widget="profileLogo"] a[href="/my/main"]').split(/\s+/)[0];
+  if (name === 'войти') return {login:true};
+  if (!/^[\p{L}-]{2,64}$/u.test(name) || /^(профиль|аккаунт|кабинет|вход|ozon)$/.test(name)) return {};
+  const avatar = text('[data-widget="userAvatar"]').split(/\s+/);
+  const index = avatar.indexOf(name);
+  const initial = avatar[index+1];
+  if (index < 0 || !/^\p{L}\.$/u.test(initial||'') ||
+      !text('[data-widget="menu"] a[href="/ozonid"]') ||
+      !text('[data-widget="menu"] a[href="/my/orderlist"]').includes('мои заказы')) return {};
+  return {identity:name+' '+initial};
+}
+
+async function run(url,{client,lease,
+    expected=profilePin(process.env.HERMES_HOME,process.env.HERMES_OZON_CDP_URL),
+    saveLease=()=>{},clearLease=()=>{}}) {
   if(!allowed(url)||!validLease(lease)) throw Error('url_refused');
   let target,session,closed=false,lastStatus=0,mainFrame='';
   try {
-    ({targetId:target}=await client.call('Target.createTarget',{url:marker(lease)}));
+    ({targetId:target}=await client.call('Target.createTarget',{url:marker(lease),background:true}));
     if(!validTarget(target)) throw Error('invalid_target');
     await saveLease(target);
     process.stderr.write('OZON_TARGET:'+target+'\n');
@@ -80,32 +124,38 @@ async function run(url,{client,lease,saveLease=()=>{},clearLease=()=>{}}) {
         ? {requestId:p.requestId,errorReason:'BlockedByClient'}:{requestId:p.requestId},session);
     });
     await client.call('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]},session);
-    await client.call('Page.navigate',{url:'https://www.ozon.ru/my/'},session);
-    await new Promise(r=>setTimeout(r,2600));
+    await client.call('Page.navigate',{url:'https://www.ozon.ru/my/main'},session);
     let account;
-    for(let attempt=0;attempt<5;attempt++){
-      account=(await client.call('Runtime.evaluate',{expression:`(()=>{const b=(document.body?.innerText||'');
-        const opening=(document.title+' '+b.slice(0,700)).toLowerCase();return {
-          url:location.origin+location.pathname,
-          signedIn:location.origin==='https://www.ozon.ru' && location.pathname==='/ozonid' &&
-            b.includes('Выйти из аккаунта'),
-          challenge:/captcha|вы не робот|похоже, нет соединения|доступ ограничен/.test(opening)
-        }})()`,returnByValue:true},session)).result?.value;
-      if(account?.signedIn||account?.challenge) break;
-      if(attempt<4) await new Promise(r=>setTimeout(r,700));
+    for(let attempt=0;attempt<7;attempt++){
+      await new Promise(r=>setTimeout(r,attempt===0?1100:700));
+      account=(await client.call('Runtime.evaluate',{
+        expression:`(${storefront.toString()})(document,location)`,returnByValue:true
+      },session)).result?.value;
+      if(account?.identity || account?.challenge || account?.login) break;
     }
-    if(!account?.signedIn && !account?.challenge && lastStatus!==200)
-      return {error:'connection_failed'};
-    if(!account?.signedIn) return {error:account?.challenge?'captcha':'login_required',
-      human_action:account?.challenge?'captcha':'login_required'};
+    if(account?.challenge) return {error:'captcha',human_action:'captcha'};
+    if(lastStatus!==200) return {error:'connection_failed'};
+    if(account?.login) return {error:'login_required',human_action:'login_required'};
+    if(!account?.identity || !expected ||
+       require('node:crypto').createHash('sha256').update(account.identity).digest('hex')!==expected)
+      return {error:'session_unverified'};
     lastStatus=0;
     await client.call('Page.navigate',{url},session);
-    await new Promise(r=>setTimeout(r,1300));
-    const product=(await client.call('Runtime.evaluate',{expression:`(()=>{const b=document.body?.innerText||'';
-      const title=document.title||'';const opening=(title+' '+b.slice(0,700)).toLowerCase();return {
-        url:location.href,title:title.slice(0,1000),content:b.slice(0,100001),
-        challenge:/captcha|вы не робот|похоже, нет соединения|доступ ограничен/.test(opening)
-      }})()`,returnByValue:true},session)).result?.value;
+    let product;
+    for(let attempt=0;attempt<5;attempt++){
+      await new Promise(r=>setTimeout(r,attempt===0?1300:650));
+      product=(await client.call('Runtime.evaluate',{expression:`(()=>{const b=document.body?.innerText||'';
+        const title=document.title||'';const opening=(title+' '+b.slice(0,700)).toLowerCase();
+        const link=document.querySelector('[data-widget="profileLogo"] a[href="/my/main"]');
+        return {
+          profile:link?.getClientRects().length ? link.innerText.trim().toLowerCase().split(/\\s+/)[0] : '',
+          url:location.href,title:title.slice(0,1000),content:b.slice(0,100001),
+          challenge:/captcha|вы не робот|похоже, нет соединения|доступ ограничен/.test(opening)
+        }})()`,returnByValue:true},session)).result?.value;
+      if(product?.challenge || product?.profile) break;
+    }
+    if(product && !product.challenge && product.profile!==account.identity.split(' ')[0])
+      return {error:'session_unverified'};
     if(!product || product.challenge || lastStatus!==200 || !allowed(product.url) ||
        !product.content?.trim()) return {error:product?.challenge?'captcha':'auth_unavailable',
          human_action:product?.challenge?'captcha':'auth_unavailable'};
@@ -171,7 +221,7 @@ function saveLease(leaseDir,lease,target) {
   const fd=fs.openSync(file,'wx',0o600);
   try{fs.writeSync(fd,JSON.stringify({lease,targetId:target}));fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
 }
-module.exports={run,cleanup,requestAllowed,cdpEndpoint};
+module.exports={profilePin,storefront,run,cleanup,requestAllowed,cdpEndpoint};
 if(!module.parent){
   (async()=>{let client;try{
     const input=JSON.parse(fs.readFileSync(0,'utf8'));
