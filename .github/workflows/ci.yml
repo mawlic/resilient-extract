@@ -29,13 +29,10 @@ jobs:
           set -euo pipefail
           git init "$RUNNER_TEMP/hermes-core"
           git -C "$RUNNER_TEMP/hermes-core" remote add origin https://github.com/NousResearch/hermes-agent.git
-          git -C "$RUNNER_TEMP/hermes-core" fetch --depth 1 origin a6d60eda2aa6d0bf59189a79647ca8e35600a141
+          git -C "$RUNNER_TEMP/hermes-core" fetch --depth 1 origin 364f6582025d4c9c85690e1030924699f175b02d
           git -C "$RUNNER_TEMP/hermes-core" checkout --detach FETCH_HEAD
-          fixture="$RUNNER_TEMP/legacy-web-contracts.patch"
-          curl --fail --silent --show-error --location --max-time 60 \
-            --output "$fixture" \
-            https://raw.githubusercontent.com/mawlic/resilient-extract/4835f832ff19028d7987de64e7cbee4886bfc730/compat/hermes/web-contracts.patch
-          printf '%s  %s\n' 9764a86b1805ce9f44ab0e8564f21b7906008f1faa94104f450da333fadbc129 "$fixture" | sha256sum --check
+          fixture="$PWD/compat/hermes/fixtures/v1.0.7-web-contracts.patch"
+          printf '%s  %s\n' f446e50cfbd53008cf4d6befa20d8cf19241646839ffe5766e69297fe4381ffb "$fixture" | sha256sum --check
           git -C "$RUNNER_TEMP/hermes-core" apply --check "$fixture"
           git -C "$RUNNER_TEMP/hermes-core" apply "$fixture"
           cd "$RUNNER_TEMP/hermes-core"
@@ -43,7 +40,7 @@ jobs:
           printf 'TEST_PYTHON=%s\n' "$__HERMES_TEST_PYTHON" >> "$GITHUB_ENV"
           printf 'HERMES_REPO=%s\n' "$RUNNER_TEMP/hermes-core" >> "$GITHUB_ENV"
       - name: Node dependency without browser download
-        run: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --prefix "$RUNNER_TEMP/browser-deps" playwright
+        run: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --prefix "$RUNNER_TEMP/browser-deps" playwright@1.58.2 --no-audit --no-fund
       - name: Every plugin Python and Node shard
         shell: bash
         run: |
@@ -55,7 +52,7 @@ jobs:
           cp ./*.py ./*.js plugin.yaml "$target/plugins/web/resilient_extract/"
           cp -R tests "$target/plugins/web/resilient_extract/"
           cp -R companions/local_browser/. "$target/plugins/web/local_browser/"
-          cp companions/scripts/web_managed_tab.py "$target/scripts/"
+          cp companions/scripts/*.py "$target/scripts/"
           cd "$target/plugins/web/resilient_extract"
           "$TEST_PYTHON" -m pytest -q tests
           node --test tests/*.test.js

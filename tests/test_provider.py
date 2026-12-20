@@ -165,6 +165,41 @@ def test_x_status_certified_browser_subset_is_full_with_explicit_gate_not_36_rep
     assert row["content"] == body and row["x_ui_reply_count"] == 1
     assert row["x_login_gated_omitted_conversation"] is True
 
+def test_x_signed_in_census_certifies_without_login_gate():
+    url = "https://x.com/TheDeFinvestor/status/2116510912991637934"
+    cards = [
+        {"id": "2116510912991637934", "author": "TheDeFinvestor", "body": "DEX share is growing"},
+        {"id": "2116642614585782598", "author": "rektdiomedes", "body": "Wholesome 🤝"},
+    ]
+    body = ("Post https://x.com/TheDeFinvestor/status/2116510912991637934\nDEX share is growing\n"
+            "Reply https://x.com/rektdiomedes/status/2116642614585782598\nWholesome 🤝\n"
+            "[Hermes: browser-visible X discussion: 1 ID-backed replies; displayed reply counter: 36 "
+            "(not an accessible-reply count); signed-in view: every reply visible to this account was read "
+            "to the end of the thread.]")
+
+    def local(extra):
+        class Local:
+            name = "local-browser"
+            async def extract(self, urls, **kwargs):
+                return [{"url": url, "title": "Post / X", "content": body,
+                         "backend_used": self.name, "metadata": {"sourceURL": url, "authenticated": True},
+                         "x_ui_certified": True, "x_ui_post_id": cards[0]["id"],
+                         "x_ui_cards": cards, "x_ui_reply_count": 1, "x_displayed_replies": 36,
+                         "x_login_gated_omitted_conversation": False, "x_ui_remaining_controls": 0,
+                         "x_ui_unseen_hidden_cards": 0, "coverage": "full", **extra}]
+        return Local()
+
+    run = lambda extra={}: asyncio.run(ResilientExtractProvider(
+        primary_provider=local(extra), primary_backend="local-browser",
+        max_browser_fallbacks_per_call=0).extract([url]))[0]
+    row = run({"x_signed_in": True})
+    assert row["coverage"] == "full" and not row.get("partial")
+    assert row["x_signed_in"] is True and row["x_login_gated_omitted_conversation"] is False
+    # Neither claim, or both at once, is not a completeness claim: never "full".
+    assert run({})["coverage"] != "full"
+    assert run({"x_signed_in": True, "x_login_gated_omitted_conversation": True})["coverage"] != "full"
+
+
 def test_x_long_segment_accepts_local_verified_census_without_card_bodies():
     url = "https://x.com/TheDeFinvestor/status/2116510912991637934"
     body = ("Post https://x.com/TheDeFinvestor/status/2116510912991637934\n" +
@@ -2612,7 +2647,9 @@ def test_auth_required_existing_durable_ticket_allows_anonymous_fallback(tmp_pat
         human_action_notifier=outbox.enqueue).extract([url]))[0]
     assert row['content'] == 'public page'
     assert row['fallback_reason'] == 'authenticated_session_failed_anonymous_fallback'
-    assert outbox.due()[0]['url'] == 'https://www.google.com/'
+    assert outbox.has_active_ticket(url, 'auth_unavailable')
+    assert outbox.due() == []  # transport diagnostics are durable, not human-action tickets
+    assert b'opaque=never-stored' not in outbox.path.read_bytes()
 
 
 def test_auth_required_ozon_failure_tickets_then_marks_anonymous_fallback(tmp_path):

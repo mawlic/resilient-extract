@@ -1065,6 +1065,14 @@ class ResilientExtractProvider(WebSearchProvider):
         return True
 
     @staticmethod
+    def _x_completeness_claim(result: Dict[str, Any]) -> bool:
+        # Logged out, the login gate bounds what the page can show; signed in, the local-browser
+        # census certified the thread itself. Exactly one of the two claims may be present.
+        gated = result.get("x_login_gated_omitted_conversation") is True
+        signed_in = result.get("x_signed_in") is True
+        return gated != signed_in
+
+    @staticmethod
     def _x_coverage(result: Dict[str, Any]) -> Optional[str]:
         requested = urlparse(str(result.get("url") or ""))
         root = re.fullmatch(r"/([^/]+)/status/(\d+)/?", requested.path, re.I)
@@ -1078,7 +1086,7 @@ class ResilientExtractProvider(WebSearchProvider):
         final_root = re.fullmatch(r"/([^/]+)/status/(\d+)/?", final.path, re.I)
         if (cards is None and result.get("backend_used") == "local-browser" and
                 result.get("x_ui_certified") is True and
-                result.get("x_login_gated_omitted_conversation") is True and
+                ResilientExtractProvider._x_completeness_claim(result) and
                 result.get("x_ui_remaining_controls") == 0 and
                 result.get("x_ui_unseen_hidden_cards") == 0 and
                 not result.get("partial") and result.get("coverage") == "full" and
@@ -1098,7 +1106,7 @@ class ResilientExtractProvider(WebSearchProvider):
             return "full"
         valid = (result.get("backend_used") == "local-browser" and
                  result.get("x_ui_certified") is True and
-                 result.get("x_login_gated_omitted_conversation") is True and
+                 ResilientExtractProvider._x_completeness_claim(result) and
                  not result.get("partial") and result.get("coverage") == "full" and
                  final.scheme == "https" and final.hostname in
                  {"x.com", "www.x.com", "twitter.com", "www.twitter.com"} and

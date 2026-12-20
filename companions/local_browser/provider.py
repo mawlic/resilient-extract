@@ -23,11 +23,19 @@ from agent.web_search_provider import WebSearchProvider
 logger = logging.getLogger(__name__)
 _NODE = os.environ.get("LOCAL_BROWSER_NODE") or shutil.which("node") or "node"
 _SCRIPT = str(Path(__file__).with_name("browser_worker.js"))
+_SHELL_ERROR_REASONS = ("empty_document", "context_changed", "frame_detached", "dom_script_failure",
+                        "cdp_protocol_failure", "document_load_failure", "document_evaluation_failure",
+                        "unclassified_shell_error")
 _lease_spec = importlib.util.spec_from_file_location("local_browser_tab_lease", Path(__file__).with_name("web_tab_lease.py"))
 if _lease_spec is None or _lease_spec.loader is None:
     raise RuntimeError("Local browser tab ownership module unavailable")
 _tab_lease = importlib.util.module_from_spec(_lease_spec)
 _lease_spec.loader.exec_module(_tab_lease)
+_handoff_spec = importlib.util.spec_from_file_location('local_browser_search_handoff', Path(__file__).with_name('search_handoff.py'))
+if _handoff_spec is None or _handoff_spec.loader is None:
+    raise RuntimeError('Local browser search handoff module unavailable')
+_handoff = importlib.util.module_from_spec(_handoff_spec)
+_handoff_spec.loader.exec_module(_handoff)
 _CHALLENGES = ("just a moment", "checking your browser", "verify you are human", "you've been blocked", "подтвердите, что запросы отправляли вы")
 # Signed-in cursor state is process-local only: never disk cache, logs, tool
 # response, URL, command-line argument, or shared browser-independent context.
@@ -56,6 +64,14 @@ def _get_reddit_continuation(token: str, url: str) -> dict | None:
     with _REDDIT_CONTINUATION_LOCK:
         saved = _REDDIT_CONTINUATIONS.get(token)
         return saved[2] if saved and saved[1] == url and time.monotonic() - saved[0] <= 1200 else None
+
+
+def _copy_reddit_continuation(token: str, url: str) -> dict | None:
+    """Detached copy for the owner's archive adapter to checkpoint an unfinished queue.
+
+    Private to the archive adapter; the state never enters a tool result."""
+    state = _get_reddit_continuation(token, url)
+    return json.loads(json.dumps(state)) if isinstance(state, dict) else None
 
 
 def _public_cloud_docs(url: str) -> bool:
@@ -120,11 +136,24 @@ def _x_post_identity(url: str) -> tuple[str, str] | None:
     return None
 
 
+X_SIGNED_IN_NOTE = "signed-in view: every reply visible to this account was read to the end of the thread"
+X_LOGIN_GATE_NOTE = "further conversation requires login and was not read"
+
+
+def _x_discussion_note(cards: list, displayed, note: str) -> str:
+    return (f"[Hermes: browser-visible X discussion: {len(cards) - 1} ID-backed replies; "
+            f"displayed reply counter: {displayed if displayed is not None else 'unknown'} "
+            f"(not an accessible-reply count); {note}.]")
+
+
 def _x_census_verified(url: str, data: dict, content: str) -> bool:
     identity = _x_post_identity(url)
     cards = data.get("x_ui_cards")
-    if (not identity or data.get("x_ui_certified") is not True or
-            data.get("x_login_gated_omitted_conversation") is not True or
+    gated = data.get("x_login_gated_omitted_conversation") is True
+    signed_in = data.get("x_signed_in") is True
+    # Logged out, the login gate bounds what the page can show. Signed in, completeness is the
+    # worker's own bottom-stable census with no reply-revealing control left. Exactly one holds.
+    if (not identity or data.get("x_ui_certified") is not True or gated == signed_in or
             not isinstance(cards, list) or not cards or
             data.get("x_ui_post_id") != identity[1] or
             type(data.get("x_ui_reply_count")) is not int or
@@ -150,9 +179,7 @@ def _x_census_verified(url: str, data: dict, content: str) -> bool:
         seen.add(post_id)
     if segmented:
         displayed = data.get("x_displayed_replies")
-        parts.append(f"[Hermes: browser-visible X discussion: {len(cards) - 1} ID-backed replies; "
-                     f"displayed reply counter: {displayed if displayed is not None else 'unknown'} "
-                     "(not an accessible-reply count); further conversation requires login and was not read.]")
+        parts.append(_x_discussion_note(cards, displayed, X_LOGIN_GATE_NOTE if gated else X_SIGNED_IN_NOTE))
         text = "\n\n".join(parts)
         start = data["content_offset"]
         return (0 <= start < len(text) and data["content_total_chars"] == len(text) and
@@ -178,20 +205,45 @@ def _organic_url(url: str) -> bool:
 
 def _worker_env(lease_path: Path) -> dict[str, str]:
     from hermes_constants import get_hermes_home
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
     child_env = served_profile_child_env(target_home=get_hermes_home(), inherit_credentials=False)
+    # Reuse the accepted local Firecrawl Playwright runtime; the gateway's
+    # restricted child environment does not inherit Node's module search path.
+    from hermes_cli.config import get_env_value_prefer_dotenv
+    module = get_env_value_prefer_dotenv("HERMES_PLAYWRIGHT_MODULE")
+    if module and Path(module).is_absolute():
+        child_env["HERMES_PLAYWRIGHT_MODULE"] = module
+    else:
+        child_env.pop("HERMES_PLAYWRIGHT_MODULE", None)
+    child_env["HERMES_LOCAL_BROWSER_CDP_PORT"] = _tab_lease.cdp_port()
     child_env["HERMES_WEB_TAB_LEASE"] = str(lease_path)
+    # Pass only the collector's non-secret counter destination, never arbitrary
+    # file paths or the rest of the parent credential environment.
+    child_env.pop("HERMES_REDDIT_METER_FILE", None)
+    meter = os.environ.get("HERMES_REDDIT_METER_FILE")
+    if meter:
+        try:
+            candidate = Path(meter)
+            root = (Path.home() / ".hermes/reddit-archive/request-metrics").resolve()
+            st = candidate.stat()
+            if (candidate.resolve().parent == root and candidate.name.startswith("run-")
+                    and candidate.suffix == ".jsonl" and not candidate.is_symlink()
+                    and candidate.is_file() and st.st_uid == os.getuid() and not st.st_mode & 0o077):
+                child_env["HERMES_REDDIT_METER_FILE"] = str(candidate.resolve())
+        except (OSError, ValueError):
+            pass
     return child_env
 
 
 def _wait_for_cdp() -> bool:
     """Bounded readiness wait after the persistent Chromium process disconnects."""
+    port = _tab_lease.cdp_port()
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         try:
-            with urlopen('http://127.0.0.1:9224/json/version', timeout=1) as response:
+            with urlopen(f'http://127.0.0.1:{port}/json/version', timeout=1) as response:
                 payload = json.load(response)
-            if str(payload.get('webSocketDebuggerUrl') or '').startswith('ws://127.0.0.1:9224/'):
+            if str(payload.get('webSocketDebuggerUrl') or '').startswith(f'ws://127.0.0.1:{port}/'):
                 return True
         except (OSError, ValueError, AttributeError):
             pass
@@ -200,40 +252,59 @@ def _wait_for_cdp() -> bool:
 
 
 def _worker(action: str, value: str, resume: dict | None = None,
-            content_offset: int | None = None) -> dict:
+            content_offset: int | None = None, max_requests: int | None = None) -> dict:
     with _BROWSER_WORKER_SLOTS:
-        return _run_worker(action, value, resume, content_offset)
+        return _run_worker(action, value, resume, content_offset, max_requests)
 
 
 def _run_worker(action: str, value: str, resume: dict | None = None,
-                content_offset: int | None = None) -> dict:
+                content_offset: int | None = None, max_requests: int | None = None, *,
+                expected_epoch: int | None = None) -> dict:
+    from hermes_constants import get_hermes_home
+    home = Path(get_hermes_home())
+    lease_state = _handoff.lease_state(home)
+    config = _handoff.settings(home)
+    if (config or expected_epoch is not None) and (lease_state[0] != 'agent' or
+            (expected_epoch is not None and lease_state[1] != expected_epoch)):
+        return {'error': 'Bot Screen is under human control', 'error_code': 'human_has_control'}
     # The Node worker closes its own pages in finally, but subprocess.run can
     # kill it on timeout. Keep the exact target IDs in a private durable lease
     # so the parent (or the no-agent janitor) can still close only those tabs.
     try:
         lease_path = _tab_lease.create_lease()
-    except (OSError, ImportError) as exc:
+    except (OSError, ImportError, ValueError) as exc:
         logger.warning("Local browser tab lease unavailable: %s", type(exc).__name__)
         return {"error": "Local browser tab ownership unavailable"}
     try:
-        payload = ({"resume": resume, "contentOffset": content_offset}
-                   if content_offset is not None else resume)
-        marker = (["options"] if content_offset is not None else ["resume"] if resume is not None else [])
+        payload = ({"resume": resume, "contentOffset": content_offset, "maxRequests": max_requests}
+                   if content_offset is not None or max_requests is not None else resume)
+        marker = ([] if action in ('inspect-search-tab','retry-search') else
+                  ["options"] if content_offset is not None or max_requests is not None
+                  else ["resume"] if resume is not None else [])
+        child_env = _worker_env(lease_path)
+        child_env.pop('HERMES_SEARCH_HANDOFF', None)
+        if action == 'search' and config:
+            child_env['HERMES_SEARCH_HANDOFF'] = '1'
         proc = subprocess.run([_NODE, _SCRIPT, action, value] + marker,
                               input=json.dumps(payload) if payload is not None else None,
                               capture_output=True, text=True,
                               timeout=(210 if action == "extract" and urlparse(value).hostname in {"reddit.com", "www.reddit.com"}
+                                       # A signed-in X thread is read to its end (loaders pressed, list walked);
+                                       # X renders slowly in a background tab, so allow the 45 s census plus navigation.
+                                       else 110 if action == "extract" and _x_post_identity(value)
                                        else 80 if action == "extract" and _attestation_site(value)
                                        else 60 if action == "extract" else 85),
-                              env=_worker_env(lease_path))
+                              env=child_env)
         if proc.returncode:
             logger.warning("Local browser %s exit=%d", action, proc.returncode)
             try:
                 payload = json.loads(proc.stdout[:8000000])
                 worker_error = str(payload.get("error") or "")
                 code = str(payload.get("error_code") or "")
+                stage = payload.get("error_stage")
+                detail = payload.get("error_reason")
             except (AttributeError, ValueError):
-                worker_error, code = "", ""
+                worker_error, code, stage, detail = "", "", None, None
             if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
                 reason = code
             elif "ERR_HTTP_RESPONSE_CODE_FAILURE" in worker_error:
@@ -242,8 +313,14 @@ def _run_worker(action: str, value: str, resume: dict | None = None,
             else:
                 reason = "worker exited unexpectedly"
                 code = "worker_error"
-            return {"error": f"Local browser {action} failed: {reason}", "error_code": code}
-        return json.loads(proc.stdout[:8000000])
+            return {"error": f"Local browser {action} failed: {reason}", "error_code": code,
+                    **({"error_stage": stage} if stage in ("cdp_attach", "cdp_target_closed", "reddit_shell") else {}),
+                    **({"error_reason": detail} if stage == "reddit_shell" and detail in _SHELL_ERROR_REASONS else {})}
+        result = json.loads(proc.stdout[:8000000])
+        candidate = result.pop('handoff', None)
+        if action == 'search' and config and not result.get('results') and isinstance(candidate, dict):
+            result['human_action_pending'] = _stage_search_handoff(home, value, candidate, lease_path, lease_state)
+        return result
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         codes = {subprocess.TimeoutExpired: "worker_timeout", json.JSONDecodeError: "worker_protocol_error"}
         code = next((value for kind, value in codes.items() if isinstance(exc, kind)), "worker_spawn_error")
@@ -254,30 +331,17 @@ def _run_worker(action: str, value: str, resume: dict | None = None,
             logger.warning("Local browser owned tab cleanup deferred to janitor (lease %s)", lease_path.name)
 
 
-def _enqueue_search_challenges(statuses: dict) -> None:
-    """Record a visibly actionable search CAPTCHA without hiding healthy results."""
-    engines = {"yandex": "https://yandex.kz/search/", "google": "https://www.google.com/search/"}
-    challenged = [engines[name] for name in engines if statuses.get(name) == "captcha"]
-    if not challenged:
-        return
+def _stage_search_handoff(home, query, candidate, lease_path, epoch):
+    """Transfer only a target recorded by this worker before its normal cleanup."""
     try:
-        from hermes_cli.config import load_config
-        from hermes_constants import get_hermes_home
-        raw = ((load_config().get("web") or {}).get("resilient_extract") or {})
-        if not raw.get("human_action_target") or not raw.get("human_action_novnc_url"):
-            return
-        sibling = Path(__file__).resolve().parents[1] / "resilient_extract" / "human_action.py"
-        spec = importlib.util.spec_from_file_location("resilient_web_human_action", sibling)
-        if spec is None or spec.loader is None:
-            return
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        home = Path(get_hermes_home())
-        outbox = module.HumanActionOutbox(home / "state" / "web-human-action-outbox.sqlite", home / "kanban.db")
-        for url in challenged:
-            outbox.enqueue(url, "captcha")
+        target = candidate.get('target')
+        if (target not in _tab_lease._recorded_ids(lease_path) or epoch[0] != 'agent'
+                or _handoff.lease_state(home) != epoch):
+            return False
+        return _handoff.Store(home).stage(candidate.get('engine'), target, query)
     except Exception as exc:
-        logger.warning("Search human-action outbox enqueue failed: %s", type(exc).__name__)
+        logger.warning('Search handoff was not staged: %s',type(exc).__name__)
+        return False
 
 
 def _enqueue_auth_failure(url: str, kind: str) -> None:
@@ -331,7 +395,15 @@ class LocalBrowserProvider(WebSearchProvider):
     def search(self, query: str, limit: int = 5) -> dict:
         if not query or len(query) > 600 or any(ord(c) < 32 or ord(c) == 127 for c in query):
             return {"success": False, "error": "Invalid search query"}
-        data = _worker("search", query)
+        from hermes_constants import get_hermes_home
+        home = Path(get_hermes_home())
+        cached = None
+        if _handoff.settings(home):
+            try:
+                cached = _handoff.Store(home).cached(query)
+            except Exception as exc:
+                logger.warning('Search handoff cache unavailable: %s', type(exc).__name__)
+        data = {'results': cached, 'recovered_after_handoff': True} if cached else _worker("search", query)
         if data.get("error_code") == "cdp_unavailable" and _wait_for_cdp():
             data = _worker("search", query)  # one fresh-worker attempt after Chromium returns
         statuses = data.get("engine_status") or {}
@@ -360,16 +432,18 @@ class LocalBrowserProvider(WebSearchProvider):
             if len(results) >= max(1, min(int(limit), 10)):
                 break
         if results:
-            payload = {"web": results}
+            payload: dict[str, object] = {"web": results}
             if data.get("searched_query"):
                 payload["searched_query"] = data["searched_query"]
             if data.get("engine_status"):
                 payload["engine_status"] = data["engine_status"]
             if auth_recovery:
                 payload["auth_recovery_required"] = auth_recovery
+            if data.get('recovered_after_handoff'):
+                payload['recovered_after_handoff'] = True
             return {"success": True, "data": payload}
-        if isinstance(data.get("engine_human_action"), dict):
-            _enqueue_search_challenges(data["engine_human_action"])
+        if data.get('human_action_pending') is True:
+            search_meta['human_action_pending'] = True
         if data.get("challenge") and not auth_recovery:
             return {"success": False, "error": "Search browser challenge", "data": search_meta}
         if auth_recovery:
@@ -382,10 +456,36 @@ class LocalBrowserProvider(WebSearchProvider):
     async def search_async(self, query: str, limit: int = 5) -> dict:
         return await asyncio.to_thread(self.search, query, limit)
 
+    def reddit_continuation_state(self, token: str, url: str) -> dict | None:
+        """Cursor state behind a continuation token this process issued for ``url`` (or None)."""
+        return _copy_reddit_continuation(token, url) if isinstance(token, str) else None
+
     def extract(self, urls: list[str], **kwargs) -> list[dict]:
         result = []
         continuation_token = kwargs.get("continuation_token")
         content_offset = kwargs.get("content_offset")
+        # A durable resume state comes only from the owner's archive adapter (its private
+        # checkpoint file), never from the public tool schema. It carries no CSRF or cookies:
+        # the worker re-captures CSRF through a genuine same-thread UI click.
+        resume_state = kwargs.get("resume_state")
+        # Private archive-only budget: how many of the page's own cursor POSTs one call may make.
+        max_cursor = kwargs.get("max_cursor_requests")
+        if max_cursor is not None and (type(max_cursor) is not int or not 0 <= max_cursor <= 1000
+                                       or len(urls) != 1 or not kwargs.get("archive_full")
+                                       or urlparse(urls[0]).hostname not in {"reddit.com", "www.reddit.com"}):
+            return [{"url": url, "title": "", "content": "", "backend_used": self.name,
+                     "error": "Invalid Reddit cursor request budget", "error_code": "invalid_continuation"} for url in urls]
+        if resume_state is not None and (len(urls) != 1 or not isinstance(resume_state, dict)
+                or continuation_token is not None or content_offset is not None
+                or urlparse(urls[0]).hostname not in {"reddit.com", "www.reddit.com"}
+                or not isinstance(resume_state.get("route"), str)
+                or not re.fullmatch(r"/svc/shreddit/more-comments/r/[a-z0-9_]+/t3_[a-z0-9]+",
+                                    resume_state["route"], re.I)
+                or not isinstance(resume_state.get("queue"), list) or len(resume_state["queue"]) > 100000
+                or any(not isinstance(resume_state.get(key, []), list)
+                       for key in ("visited", "comments", "missingCursors", "jsonPending", "knownIds"))):
+            return [{"url": url, "title": "", "content": "", "backend_used": self.name,
+                     "error": "Invalid Reddit resume state", "error_code": "invalid_continuation"} for url in urls]
         if content_offset is not None and (type(content_offset) is not int or content_offset < 0):
             return [{"url": url, "title": "", "content": "", "backend_used": self.name,
                      "error": "Invalid Reddit text offset", "error_code": "invalid_continuation"} for url in urls]
@@ -412,7 +512,8 @@ class LocalBrowserProvider(WebSearchProvider):
                                "error": "Signed-in Ozon extraction requires resilient-extract",
                                "error_code": "auth_unverified"})
                 continue
-            data = (_worker("extract", url, _get_reddit_continuation(continuation_token, url), content_offset)
+            data = (_worker("extract", url, resume_state, None, max_cursor) if resume_state is not None or max_cursor is not None else
+                    _worker("extract", url, _get_reddit_continuation(continuation_token, url), content_offset)
                     if continuation_token and content_offset is not None else
                     _worker("extract", url, _get_reddit_continuation(continuation_token, url))
                     if continuation_token else
@@ -519,13 +620,29 @@ class LocalBrowserProvider(WebSearchProvider):
                               isinstance(data.get("reddit_comments"), list) and
                               len(data["reddit_comments"]) == data["reddit_json_comment_nodes"] and
                               all(row.get("state") in {"deleted", "removed"} for row in data["reddit_comments"]))
-                if not (zero or replies or tombstones or
+                # The archive can persist a verified post and unfinished queue even when
+                # no readable reply was reached before the worker deadline. This is not
+                # a successful public text extraction or an assertion of zero comments.
+                deadline_prefix = False
+                if (kwargs.get("archive_full") and data.get("reddit_deadline_exhausted") is True and
+                    data.get("coverage") == "partial" and data.get("partial") is True and
+                    data.get("authenticated") is True and data.get("reddit_source") == "authenticated-json" and
+                    isinstance(data.get("reddit_post"), dict) and isinstance(data.get("reddit_comments"), list) and
+                    isinstance(cursor_state, dict) and isinstance(cursor_state.get("queue"), list) and cursor_state["queue"]):
+                    pattern = r"^/r/([a-z0-9_]+)/comments/([a-z0-9]+)(?:/|$)"
+                    requested = re.match(pattern, urlparse(url).path.lower())
+                    current = re.match(pattern, urlparse(final_url).path.lower())
+                    deadline_prefix = bool(requested and current and requested.groups() == current.groups() and
+                        urlparse(final_url).hostname in ("reddit.com", "www.reddit.com") and
+                        data["reddit_post"].get("id") == requested[2] and
+                        cursor_state.get("route") == f"/svc/shreddit/more-comments/r/{requested[1]}/t3_{requested[2]}")
+                if not (zero or replies or tombstones or deadline_prefix or
                         (type(data.get("content_offset")) is int and data["content_offset"] > 0 and
                          data.get("authenticated") is True and
                          data.get("reddit_source") in {"authenticated-json", "authenticated-ui"} and
                          type(reply_count) is int and reply_count > 0 and content.strip())):
                     error = "Reddit thread has no identifiable reply bodies or corroborated zero comments"
-            if continuation_token and data.get("reddit_source") not in {"authenticated-json", "authenticated-ui"}:
+            if not error and continuation_token and data.get("reddit_source") not in {"authenticated-json", "authenticated-ui"}:
                 error = "Reddit continuation lost authenticated thread evidence"
                 error_code = "invalid_continuation"
             if error:
@@ -535,6 +652,10 @@ class LocalBrowserProvider(WebSearchProvider):
                 result.append({"url": url, "title": "", "content": "", "error": error, "backend_used": self.name,
                                **({"error_code": error_code} if isinstance(error_code, str) and
                                   re.fullmatch(r"[a-z][a-z0-9_]{0,63}", error_code) else {}),
+                               **({"error_stage": data["error_stage"]} if
+                                  data.get("error_stage") in ("cdp_attach", "cdp_target_closed", "reddit_shell") else {}),
+                               **({"error_reason": data["error_reason"]} if data.get("error_stage") == "reddit_shell" and
+                                  data.get("error_reason") in _SHELL_ERROR_REASONS else {}),
                                **({"human_action": human_action} if human_action in {"captcha", "login_required", "verification_required"} else {})})
             else:
                 if continuation_token:
@@ -544,7 +665,13 @@ class LocalBrowserProvider(WebSearchProvider):
                         urlparse(url).hostname in {"reddit.com", "www.reddit.com"} and
                         "/comments/" in urlparse(url).path.lower() and
                         data.get("reddit_source") in {"authenticated-json", "authenticated-ui"}):
-                    next_continuation_token = _remember_reddit_continuation(url, cursor_state)
+                    # A refused queue is only of use to the owner's archive adapter (which
+                    # checkpoints it for the next run); the public tool gets no token to
+                    # resume a denied thread with.
+                    failures = data.get("reddit_partial_failures")
+                    refused = isinstance(failures, dict) and failures.get("denialStatus") in (401, 403, 429)
+                    if not refused or kwargs.get("archive_full"):
+                        next_continuation_token = _remember_reddit_continuation(url, cursor_state)
                 reddit_url = urlparse(url).hostname in {"reddit.com", "www.reddit.com"}
                 max_chars = (1000000 if reddit_url else 40000 if
                              (_protected_site(url) or _public_cloud_docs(url) or _x_post_identity(url)) else 500000)
@@ -583,7 +710,9 @@ class LocalBrowserProvider(WebSearchProvider):
                     elif len(content) > max_chars and not data.get("partial"):
                         note = "[Hermes: extracted text exceeded the bounded provider transfer; remaining text is unavailable.]"
                     elif _x_post_identity(url):
-                        note = "[Hermes: X browser-visible reply census could not be certified; partial discussion.]"
+                        reason = data.get("x_ui_unverified_reason")
+                        note = ("[Hermes: X browser-visible reply census could not be certified; partial discussion"
+                                + (f": {reason}" if isinstance(reason, str) and reason.strip() else "") + ".]")
                     elif data.get("reddit_source") == "authenticated-json":
                         note = ("[Hermes: authenticated Reddit JSON yielded "
                                 f"{int(data.get('reddit_reply_count') or 0)} readable replies from "
@@ -610,7 +739,9 @@ class LocalBrowserProvider(WebSearchProvider):
                                **({"protected_origin": True} if _protected_site(url) else {}),
                                "metadata": {"sourceURL": final_url, "title": title,
                                             **({"authenticated": True} if site or
-                                               (reddit_url and data.get("authenticated") is True) else {})},
+                                               (reddit_url and data.get("authenticated") is True) or
+                                               # A signed-in X thread was read in the account's own view.
+                                               (_x_post_identity(url) and data.get("x_signed_in") is True) else {})},
                                **({"content_snapshot": data["content_snapshot"]}
                                   if segmented_text and isinstance(data.get("content_snapshot"), str)
                                   and re.fullmatch(r"[0-9a-f]{64}", data["content_snapshot"]) else {}),
@@ -625,7 +756,8 @@ class LocalBrowserProvider(WebSearchProvider):
                                    **({"x_ui_cards": data["x_ui_cards"]} if not segmented_text else {}),
                                    "x_ui_reply_count": data["x_ui_reply_count"],
                                    "x_displayed_replies": data.get("x_displayed_replies"),
-                                   "x_login_gated_omitted_conversation": True,
+                                   "x_login_gated_omitted_conversation": data.get("x_login_gated_omitted_conversation") is True,
+                                   **({"x_signed_in": True} if data.get("x_signed_in") is True else {}),
                                    "x_ui_remaining_controls": 0, "x_ui_unseen_hidden_cards": 0}
                                   if _x_post_identity(url) and not partial and
                                   _x_census_verified(url, data, str(data.get("content") or "")) else {}),
@@ -636,9 +768,13 @@ class LocalBrowserProvider(WebSearchProvider):
                                    "reddit_ui_card_census_certified",
                                    "reddit_partial_requests", "reddit_ui_certified", "reddit_ui_missing_bodies",
                                    "reddit_ui_remaining_controls", "reddit_ui_pending_loaders", "reddit_ui_expanded",
-                                   "reddit_json_unresolved", "reddit_tombstone_count",
+                                   "reddit_json_unresolved", "reddit_tombstone_count", "reddit_resumed",
                                    "reddit_partial_failures", "reddit_partial_missing_cursors")
                                    if key in data} if reddit_url else {}),
+                               **({"reddit_deadline_exhausted": True} if reddit_url and partial and
+                                  data.get("reddit_deadline_exhausted") is True else {}),
+                               **({"reddit_cursor_interrupted": True} if reddit_url and partial and
+                                  data.get("reddit_cursor_interrupted") is True else {}),
                                **({"reddit_json_comment_nodes": data["reddit_json_comment_nodes"],
                                    "reddit_source": "authenticated-json"} if data.get("reddit_source") == "authenticated-json" else {}),
                                **({"reddit_post": data["reddit_post"], "reddit_comments": data["reddit_comments"]}

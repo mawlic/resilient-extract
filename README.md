@@ -1,4 +1,6 @@
-# Resilient Extract 2.0.4
+# Resilient Extract 2.0.5
+
+[Unified web runtime and profile-local tab janitor](companions/DEPLOYMENT.md).
 
 A Hermes **URL-reading provider**, with an optional local-browser/search companion.
 Discovery, reading and interaction remain separate:

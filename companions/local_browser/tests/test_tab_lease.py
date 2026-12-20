@@ -49,6 +49,35 @@ def test_reap_exact_owned_target_never_other_pages(monkeypatch, tmp_path):
     assert not f.exists()
 
 
+def test_distinct_local_chromium_ports_do_not_share_worker_leases(monkeypatch, tmp_path):
+    monkeypatch.setattr(lease, 'get_hermes_home', lambda: tmp_path)
+    monkeypatch.setenv('HERMES_LOCAL_BROWSER_CDP_PORT', '9225')
+    other_port_lease = lease.create_lease()
+    monkeypatch.setenv('HERMES_LOCAL_BROWSER_CDP_PORT', '9226')
+    assert lease.lease_directory() != other_port_lease.parent
+    assert not lease.reap_lease(other_port_lease)
+    assert other_port_lease.exists()
+
+
+def test_cleanup_targets_configured_loopback_port_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(lease, 'get_hermes_home', lambda: tmp_path)
+    monkeypatch.setenv('HERMES_LOCAL_BROWSER_CDP_PORT', '9225')
+    owned, unowned = 'A' * 32, 'B' * 32
+    fake = FakeCDP([owned, unowned])
+
+    class CheckedCDP:
+        def open(self, url, timeout):
+            assert url.startswith('http://127.0.0.1:9225/')
+            return fake.open(url, timeout)
+
+    monkeypatch.setattr(lease, '_OPENER', CheckedCDP())
+    f = lease.create_lease()
+    f.write_text(owned + '\n')
+    assert lease.reap_lease(f)
+    assert fake.closed == [owned]
+    assert fake.ids == {unowned}
+
+
 def test_failed_cdp_retains_durable_lease_for_retry(monkeypatch, tmp_path):
     f = tmp_path / 'web-tab-lease-test.txt'
     f.write_text('A' * 32 + '\n')
@@ -66,6 +95,6 @@ def test_sweep_waits_for_active_worker_then_removes_stale_lease(monkeypatch, tmp
     monkeypatch.setattr(lease.time, 'time', lambda: 1000)
     os.utime(f, (920, 920))
     assert lease.sweep_stale() == {'reaped': 0, 'failed': 0, 'pending': 1}
-    os.utime(f, (800, 800))
+    os.utime(f, (690, 690))
     assert lease.sweep_stale() == {'reaped': 1, 'failed': 0, 'pending': 0}
     assert not f.exists()

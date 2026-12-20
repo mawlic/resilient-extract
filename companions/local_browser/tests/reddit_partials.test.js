@@ -5,11 +5,14 @@ const URL = 'https://www.reddit.com/r/singularity/comments/1xhtwjm/gemini_4_carb
 const route = '/svc/shreddit/more-comments/r/singularity/t3_1xhtwjm';
 
 // DOM fixtures model the browser's DOMParser output without reaching Reddit or storing credentials.
-function card(id, {body = 'Readable text', author = 'reader', parent = 't3_1xhtwjm', media = false} = {}) {
+function card(id, {body = 'Readable text', author = 'reader', parent = 't3_1xhtwjm', media = false, renderedEmpty = false} = {}) {
   const el = {getAttribute: name => ({thingid: 't1_' + id, parentid: parent, author})[name] || null,
     querySelector: selector => media && selector.includes('img') ? {closest:()=>el} : null};
   el.querySelectorAll = () => body === null ? [] : [{textContent: body, innerText: body,
-    closest: () => el}];
+    closest: selector => selector === 'shreddit-comment[thingid]' ? el : null,
+    matches: selector => renderedEmpty && selector === 'div.md[slot="comment"]',
+    getClientRects: () => renderedEmpty ? [1] : [],
+    children: renderedEmpty ? [{matches: selector => selector === 'div[dir]', children: []}] : []}];
   return el;
 }
 function doc(cards = [], partials = [], count = '525') {
@@ -82,6 +85,25 @@ test('signed-in zero-comment JSON and empty UI certify a real zero without a lit
   assert.equal(row.reddit_reply_count,0);
   assert.equal(row.reddit_ui_comment_nodes,0);
   assert.equal(row.authenticated,true);
+});
+
+test('explicit whitespace in JSON corroborates an empty rendered reply without fabricating a body', async () => {
+  const h = harness({click:false,initial:doc([card('text'),card('empty',{body:'',renderedEmpty:true})])});
+  const json=[{data:{children:[{kind:'t3',data:{id:'1xhtwjm',title:'Fixture',num_comments:5}}]}},
+    {data:{children:[{kind:'t1',data:{id:'text',parent_id:'t3_1xhtwjm',author:'reader',body:'Readable text'}},
+      {kind:'t1',data:{id:'empty',parent_id:'t3_1xhtwjm',author:'reader',body:'\n\n'}}]}}];
+  h.page.context=()=>({request:{get:async()=>({status:()=>200,headers:()=>({'content-type':'application/json'}),json:async()=>json})}});
+  const row=await authenticatedRedditComments(h.page,URL);
+  assert.equal(row.coverage,'full');
+  assert.equal(row.reddit_reply_count,1);
+  assert.equal(row.reddit_ui_missing_bodies,0);
+  assert.equal(row.reddit_comments.find(x=>x.id==='empty').body,'\n\n');
+  assert.equal(h.requests.length,0);
+  delete json[1].data.children[1].data.body;
+  const unresolved=await authenticatedRedditComments(h.page,URL);
+  assert.equal(unresolved.coverage,'partial');
+  assert.equal(unresolved.reddit_ui_missing_bodies,1);
+  assert.equal(unresolved.reddit_partial_failures.csrf,0,'no visible loader needs credentials');
 });
 
 test('chains nested and scroll-exposed top-level cursors; dedupes IDs without treating displayed 525 as target', async () => {
@@ -175,8 +197,7 @@ test('JSON/partial merge certifies exact UI IDs without equating 525 counter to 
     fragments:{first:doc([card('b',{body:'Partial-only reply'})])}});
   const original = h.page.context;
   const json = [{data:{children:[{kind:'t3',data:{id:'1xhtwjm',title:'Fixture thread',num_comments:525}}]}},
-    {data:{children:[{kind:'t1',data:{id:'a',parent_id:'t3_1xhtwjm',author:'reader',body:'JSON body'}},
-      {kind:'more',data:{children:['b'],parent_id:'t1_a',count:1}}]}}];
+    {data:{children:[{kind:'t1',data:{id:'a',parent_id:'t3_1xhtwjm',author:'reader',body:'JSON body'}}]}}];
   h.page.context = () => ({request:{...original().request,
     get: async (url) => ({status:()=>url.includes('/api/morechildren') ? 403 : 200,
       headers:()=>({'content-type':url.includes('/api/morechildren') ? 'text/html' : 'application/json'}),
@@ -440,4 +461,161 @@ test('no UI click/CSRF with a pending cursor means partial; request cap and trun
   assert.equal(capped.requests,1);
   const noClick = harness({click:false,initial:doc([card('a')],[[route,'first']])});
   assert.equal((await traverseRedditPartials(noClick.page, URL)).complete,false);
+});
+
+test('a denied or rate-limited cursor stops the request queue with its safe HTTP status', async () => {
+  for (const status of [401, 403, 429]) {
+    const h = harness({initial:doc([card('a')],[[route,'first'],[route,'second']]),status});
+    const row = await traverseRedditPartials(h.page,URL);
+    assert.equal(row.complete,false);
+    assert.equal(h.requests.length,1);
+    assert.equal(row.failureKinds.denialStatus,status);
+    assert.ok(row.remaining > 0);
+  }
+});
+
+test('unexpected cursor status or content type stops further same-thread requests', async () => {
+  for (const variant of [{status:503}, {contentType:'text/html'}]) {
+    const h = harness({initial:doc([card('a')],[[route,'first'],[route,'second']]),...variant});
+    const row = await traverseRedditPartials(h.page,URL);
+    assert.equal(row.complete,false);
+    assert.equal(h.requests.length,1);
+    assert.equal(row.failureKinds.responseStatus, variant.status || 200);
+    assert.equal(row.failureKinds.contentTypeMismatch,Boolean(variant.contentType));
+  }
+});
+
+// Durable cross-run resume (owner's archive checkpoint). A denied or budget-stopped
+// traversal hands its untraversed queue back to the caller; it never certifies here.
+test('a transport break preserves the interrupted cursor and verified siblings without resending', async () => {
+  const h = harness({initial:doc([card('base')],[[route,'first'],[route,'interrupted'],[route,'last']]),
+    fragments:{first:doc([card('fresh')]),last:doc([card('last')])},
+    onPost:(_url,{form})=>{if(form.cursor==='interrupted')throw Error('fixture transport disconnected');}});
+  const row=await traverseRedditPartials(h.page,URL);
+  assert.equal(row.complete,false);
+  assert.equal(row.interrupted,true);
+  assert.deepEqual(row.ids,['base','fresh']);
+  assert.deepEqual(h.requests.map(r=>r.options.form.cursor),['first','interrupted']);
+  assert.deepEqual(row.continuation.queue.map(x=>x.cursor),['interrupted','last']);
+  assert.equal(row.continuation.visited.some(k=>k.endsWith('|interrupted')),false);
+});
+
+test('a denied cursor hands back the untraversed queue for the next run without certifying', async () => {
+  const h = harness({initial:doc([card('a')],[[route,'first'],[route,'second']]),status:403});
+  const row = await traverseRedditPartials(h.page,URL);
+  assert.equal(row.complete,false);
+  assert.equal(row.error,true);
+  assert.equal(h.requests.length,1);
+  assert.equal(row.failureKinds.denialStatus,403);
+  assert.equal(row.continuation.route,route);
+  assert.equal(row.continuation.queue.map(p=>p.cursor).join(','),'second');
+  assert.deepEqual(row.continuation.visited,['https://www.reddit.com'+route+'|first']);
+  assert.equal(row.continuation.comments[0].id,'a');
+});
+
+test('a navigation away from the thread invalidates the remaining queue', async () => {
+  const h = harness({initial:doc([card('a')],[[route,'first'],[route,'second']])});
+  let navigated=false;
+  h.page.url = () => (navigated ? 'https://www.reddit.com/r/other/' : URL);
+  const context = h.page.context();
+  const post = context.request.post;
+  context.request.post = async (url, options) => {navigated=true; return post(url, options);};
+  h.page.context = () => context;
+  const row = await traverseRedditPartials(h.page,URL);
+  assert.equal(row.complete,false);
+  assert.equal(row.offThread,true);
+  assert.equal(row.continuation,undefined);
+});
+
+test('a resumed traversal after a denial continues from the saved queue and reaches the suffix', async () => {
+  const denied = harness({initial:doc([card('a')],[[route,'first'],[route,'second']]),status:403});
+  const first = await traverseRedditPartials(denied.page,URL);
+  const resumed = harness({initial:doc([card('a')],[[route,'first']]),
+    fragments:{second:doc([card('b',{body:'Unseen suffix'})])}});
+  const second = await traverseRedditPartials(resumed.page,URL,{resume:first.continuation});
+  assert.deepEqual(resumed.requests.map(r=>r.options.form.cursor),['second']);
+  assert.equal(second.complete,true);
+  assert.equal(second.error,false);
+  assert.equal(second.continuation,undefined);
+  assert.deepEqual(second.ids.sort(),['a','b']);
+});
+
+test('stub replies are expanded only through the page\'s own cursor protocol, never the blocked legacy endpoint', async () => {
+  const json = [{data:{children:[{kind:'t3',data:{id:'1xhtwjm',title:'Fixture',num_comments:3}}]}},
+    {data:{children:[{kind:'t1',data:{id:'a',parent_id:'t3_1xhtwjm',author:'reader',body:'JSON body'}},
+      {kind:'more',data:{children:['m1','m2'],count:2,parent_id:'t3_1xhtwjm'}}]}}];
+  const h = harness({initial:doc([card('a',{body:'JSON body'})],[[route,'first']]),
+    fragments:{first:doc([card('m1',{body:'Hidden reply one'}),card('m2',{body:'Hidden reply two'})])}});
+  const legacy=[];
+  const original = h.page.context;
+  h.page.context = () => ({request:{...original().request,
+    get: async (url) => { if (url.includes('/api/morechildren')) {legacy.push(url); return {status:()=>403,headers:()=>({'content-type':'text/html'})};}
+      return {status:()=>200,headers:()=>({'content-type':'application/json'}),json:async()=>json}; }}});
+  const row = await authenticatedRedditComments(h.page, URL);
+  assert.deepEqual(legacy,[]);
+  assert.equal(row.coverage,'full');
+  assert.equal(row.reddit_json_unresolved,0);
+  assert.equal(row.reddit_partial_failures,undefined);
+  assert.deepEqual(h.requests.map(r=>r.options.form.cursor),['first']);
+  assert.equal(row.expanded_replies_controls,1);
+  assert.deepEqual(row.reddit_comments.map(c=>c.id).sort(),['a','m1','m2']);
+  assert.equal(row.reddit_reply_count,3);
+});
+
+test('stub replies the page protocol does not deliver stay unresolved without a refusal or a checkpoint', async () => {
+  const json = [{data:{children:[{kind:'t3',data:{id:'1xhtwjm',title:'Fixture',num_comments:150}}]}},
+    {data:{children:[{kind:'t1',data:{id:'a',parent_id:'t3_1xhtwjm',author:'reader',body:'JSON body'}},
+      {kind:'more',data:{children:['m1','m2'],count:150,parent_id:'t3_1xhtwjm'}}]}}];
+  const h = harness({initial:doc([card('a',{body:'JSON body'})])});
+  const legacy=[];
+  const original = h.page.context;
+  h.page.context = () => ({request:{...original().request,
+    get: async (url) => { if (url.includes('/api/morechildren')) {legacy.push(url); return {status:()=>403,headers:()=>({'content-type':'text/html'})};}
+      return {status:()=>200,headers:()=>({'content-type':'application/json'}),json:async()=>json}; }}});
+  const row = await authenticatedRedditComments(h.page, URL);
+  assert.deepEqual(legacy,[]);
+  assert.equal(row.coverage,'partial');
+  assert.equal(row.reddit_partial_failures.undeliveredStubs,2);
+  assert.equal(row.reddit_partial_failures.denialStatus,undefined);
+  assert.equal(row.reddit_json_unresolved,150);
+  assert.equal(row.reddit_continuation,undefined);
+  assert.deepEqual(h.requests,[]);
+  assert.deepEqual(row.reddit_comments.map(c=>c.id),['a']);
+});
+
+test('a resumed read counts ledger IDs the page need not deliver again', async () => {
+  const json = [{data:{children:[{kind:'t3',data:{id:'1xhtwjm',title:'Fixture',num_comments:2}}]}},
+    {data:{children:[{kind:'t1',data:{id:'a',parent_id:'t3_1xhtwjm',author:'reader',body:'JSON body'}},
+      {kind:'more',data:{children:['m1'],count:1,parent_id:'t3_1xhtwjm'}}]}}];
+  const h = harness({initial:doc([card('a',{body:'JSON body'})])});
+  const original = h.page.context;
+  h.page.context = () => ({request:{...original().request,
+    get: async () => ({status:()=>200,headers:()=>({'content-type':'application/json'}),json:async()=>json})}});
+  const fresh = await authenticatedRedditComments(h.page, URL);
+  assert.equal(fresh.coverage,'partial');
+  assert.equal(fresh.reddit_partial_failures.undeliveredStubs,1);
+  const resumed = await authenticatedRedditComments(h.page, URL,
+    {resume:{route, queue:[], visited:[], comments:[], missingCursors:[], knownIds:['m1']}});
+  assert.equal(resumed.coverage,'full');
+  assert.equal(resumed.reddit_resumed,true);
+  assert.equal(resumed.reddit_json_unresolved,0);
+});
+
+test('cursor POSTs are paced and a rate limit on the page protocol stops with a resumable queue', async () => {
+  const h = harness({initial:doc([card('a')],[[route,'first'],[route,'second'],[route,'third']]),
+    fragments:{first:doc([card('a')]),second:doc([card('a')]),third:doc([card('a')])}});
+  const waits=[];
+  const originalWait = h.page.waitForTimeout;
+  h.page.waitForTimeout = async ms => {waits.push(ms); await originalWait(ms);};
+  const row = await traverseRedditPartials(h.page,URL);
+  assert.equal(row.complete,true);
+  assert.equal(h.requests.length,3);
+  assert.ok(waits.filter(ms=>ms===300).length>=2);
+  assert.ok(waits.every(ms=>ms>=300));
+  const limited = harness({initial:doc([card('a')],[[route,'first'],[route,'second']]),status:cursor=>cursor==='first'?429:200,
+    fragments:{second:doc([card('a')])}});
+  const stopped = await traverseRedditPartials(limited.page,URL);
+  assert.equal(limited.requests.length,1);
+  assert.equal(stopped.failureKinds.denialStatus,429);
+  assert.equal(stopped.continuation.queue.map(p=>p.cursor).join(','),'second');
 });

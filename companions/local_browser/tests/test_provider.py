@@ -588,24 +588,25 @@ def test_challenged_search_engine_does_not_ticket_when_other_engine_has_results(
         "engine_human_action": {"yandex": "captcha"},
     })
     calls = []
-    monkeypatch.setattr(module, "_enqueue_search_challenges", lambda statuses: calls.append(statuses))
+    monkeypatch.setattr(module, '_stage_search_handoff', lambda *args: calls.append(args))
     result = Provider().search("новости")
     assert calls == []
     assert result["success"] is True
     assert result["data"]["web"][0]["engine"] == "google"
 
 
-def test_visible_search_challenge_without_results_still_queues_ticket(monkeypatch):
+def test_visible_search_challenge_without_live_handoff_does_not_report_ticket(monkeypatch):
     monkeypatch.setattr(module, '_worker', lambda *_: {
         'results': [], 'challenge': True,
         'engine_status': {'yandex': 'challenge', 'google': 'error'},
         'engine_human_action': {'yandex': 'captcha'},
     })
     calls = []
-    monkeypatch.setattr(module, '_enqueue_search_challenges', lambda statuses: calls.append(statuses))
+    monkeypatch.setattr(module, '_stage_search_handoff', lambda *args: calls.append(args))
     result = Provider().search('blocked')
     assert result['success'] is False
-    assert calls == [{'yandex': 'captcha'}]
+    assert calls == []
+    assert 'human_action_pending' not in result['data']
 
 
 def test_unrendered_challenge_error_cannot_open_human_ticket(monkeypatch):
@@ -614,7 +615,7 @@ def test_unrendered_challenge_error_cannot_open_human_ticket(monkeypatch):
         "engine_status": {"yandex": "error", "google": "ok"},
     })
     calls = []
-    monkeypatch.setattr(module, "_enqueue_search_challenges", lambda actions: calls.append(actions))
+    monkeypatch.setattr(module, '_stage_search_handoff', lambda *args: calls.append(args))
     result = Provider().search("новости")
     assert result["success"] is True and calls == []
     monkeypatch.setattr(module, "_worker", lambda *_args: {
@@ -625,22 +626,16 @@ def test_unrendered_challenge_error_cannot_open_human_ticket(monkeypatch):
     assert result["success"] is True and calls == []  # No visible-action signal.
 
 
-def test_challenged_search_enqueues_shared_outbox_without_query_or_body(monkeypatch, tmp_path):
-    cfg = types.ModuleType("hermes_cli.config")
-    cfg.load_config = lambda: {"web": {"resilient_extract": {
-        "human_action_target": "matrix:!room:server:$thread",
-        "human_action_novnc_url": "https://browser.example/vnc.html",
-    }}}
-    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
-    monkeypatch.setitem(sys.modules, "hermes_cli.config", cfg)
-    constants = types.ModuleType("hermes_constants")
-    constants.get_hermes_home = lambda: tmp_path
-    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
-    module._enqueue_search_challenges({"yandex": "captcha"})
-    import sqlite3
-    with sqlite3.connect(tmp_path / "state/web-human-action-outbox.sqlite") as db:
-        rows = db.execute("SELECT site,kind,url FROM issues").fetchall()
-    assert rows == [("yandex.kz", "captcha", "https://yandex.kz/")]
+def test_transfer_requires_current_epoch_and_exact_owned_tab(tmp_path):
+    owned, other = 'A' * 32, 'B' * 32
+    path = tmp_path / 'lease.txt'
+    path.write_text(owned + '\n')
+    assert not module._stage_search_handoff(tmp_path,'query',{'engine':'google','target':other},path,('agent',0))
+    assert not module._stage_search_handoff(tmp_path,'query',{'engine':'google','target':owned},path,('agent',1))
+    assert module._stage_search_handoff(tmp_path,'query',{'engine':'google','target':owned},path,('agent',0))
+    row = module._handoff.Store(tmp_path).current()
+    assert row['tab'] == owned
+    assert row['state'] == 'pending'
 
 
 def test_search_async_matches_sync(monkeypatch):
@@ -916,6 +911,42 @@ def test_worker_structured_failure_keeps_category_but_not_private_url(monkeypatc
     assert result['error_code'] == code
     assert 'token=secret' not in result['error']
     assert 'token=secret' not in str(result)
+
+
+@pytest.mark.parametrize('code,stage', [('cdp_unavailable', 'cdp_attach'), ('cdp_unavailable', 'cdp_target_closed'),
+                                        ('parser_timeout', 'reddit_shell'), ('cdp_unavailable', 'https://example.org/private')])
+def test_reddit_worker_failure_keeps_only_safe_stage(monkeypatch, code, stage):
+    monkeypatch.setattr(module.subprocess, 'run', lambda *a, **k: types.SimpleNamespace(
+        returncode=1, stderr='', stdout=json.dumps({'error_code': code, 'error_stage': stage})))
+    row = Provider().extract(['https://www.reddit.com/r/test/comments/abc123/'])[0]
+    assert row['error_code'] == code
+    assert row['error'] == f'Local browser extract failed: {code}'
+    assert row.get('error_stage') == (stage if not stage.startswith('https:') else None)
+
+
+@pytest.mark.parametrize('detail,expected', [('empty_document', 'empty_document'), ('https://example.org/private', None)])
+def test_shell_failure_detail_must_be_allowlisted(monkeypatch, detail, expected):
+    monkeypatch.setattr(module.subprocess, 'run', lambda *a, **k: types.SimpleNamespace(
+        returncode=1, stderr='', stdout=json.dumps({'error_code':'worker_error','error_stage':'reddit_shell','error_reason':detail})))
+    row=Provider().extract(['https://www.reddit.com/r/test/comments/abc123/'])[0]
+    assert row['error_stage']=='reddit_shell'
+    assert row.get('error_reason')==expected
+
+
+def test_archive_keeps_verified_post_and_pending_queue_at_deadline_without_readable_replies(monkeypatch):
+    url = 'https://www.reddit.com/r/test/comments/abc123/'
+    state = {'route': '/svc/shreddit/more-comments/r/test/t3_abc123', 'queue': [{'cursor': 'fixture'}]}
+    data = {'url': url, 'final_url': url, 'title': 'Fixture', 'content': 'Fixture\nComments Section',
+            'authenticated': True, 'coverage': 'partial', 'partial': True, 'reddit_source': 'authenticated-json',
+            'reddit_post': {'id': 'abc123'}, 'reddit_comments': [], 'reddit_json_comment_nodes': 0,
+            'reddit_reply_count': 0, 'reddit_comment_count': 1, 'remaining_more_replies': 1,
+            'reddit_deadline_exhausted': True, 'reddit_continuation': state}
+    monkeypatch.setattr(module, '_worker', lambda *args: dict(data))
+    row = Provider().extract([url], archive_full=True)[0]
+    assert row['coverage'] == 'partial' and row['reddit_deadline_exhausted'] is True
+    assert row['reddit_post']['id'] == 'abc123' and row['reddit_comments'] == []
+    assert row.get('reddit_continuation_token')
+    assert 'error' in Provider().extract([url])[0]  # Public readers still require readable evidence.
 
 
 def test_reddit_worker_budget_covers_bounded_ui_expansion(monkeypatch, tmp_path):
