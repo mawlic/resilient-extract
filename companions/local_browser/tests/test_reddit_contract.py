@@ -142,7 +142,7 @@ class RedditContract(unittest.TestCase):
                    'reddit_reply_count': 1, 'reddit_comment_count': 1, 'coverage': 'full', 'partial': False}
         with patch.object(module, '_worker', return_value=payload) as worker:
             result = module.LocalBrowserProvider().extract([URL], archive_full=True, resume_state=dict(self.STATE))[0]
-        worker.assert_called_once_with('extract', URL, self.STATE, None, None)
+        worker.assert_called_once_with('extract', URL, self.STATE, None, None, module._reddit_binding())
         self.assertNotIn('error', result)
         self.assertNotIn('resume_state', result)
         self.assertNotIn('_checkpoint_state', result)
@@ -152,7 +152,7 @@ class RedditContract(unittest.TestCase):
                    'reddit_reply_count': 1, 'reddit_comment_count': 1, 'coverage': 'full', 'partial': False}
         with patch.object(module, '_worker', return_value=payload) as worker:
             module.LocalBrowserProvider().extract([URL], archive_full=True, max_cursor_requests=40)
-            worker.assert_called_once_with('extract', URL, None, None, 40)
+            worker.assert_called_once_with('extract', URL, None, None, 40, module._reddit_binding())
             worker.reset_mock()
             # Not a public-tool knob: it needs archive_full, one Reddit URL and a bounded integer.
             for kwargs in ({'max_cursor_requests': 40}, {'archive_full': True, 'max_cursor_requests': -1},

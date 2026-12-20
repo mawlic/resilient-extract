@@ -4,23 +4,30 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {allowed, allowedResource} = require('./ozon_remote.js');
-function cdpEndpoint(value = process.env.HERMES_OZON_CDP_URL || 'http://127.0.0.1:9228') {
-  let u;try {u=new URL(value)} catch (_) {throw Error('unsafe_cdp_endpoint')}
-  if(u.protocol!=='http:' || u.hostname!=='127.0.0.1' || !u.port ||
-     u.username || u.password || u.pathname!=='/' || u.search || u.hash)
-    throw Error('unsafe_cdp_endpoint');
-  return u.origin;
+function cdpEndpoint(value = process.env.HERMES_OZON_CDP_URL) {
+  const match = typeof value === 'string' && /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/?$/.exec(value);
+  if (!match || Number(match[1]) > 65535) throw Error('unsafe_cdp_endpoint');
+  return `http://127.0.0.1:${match[1]}`;
 }
-const ENDPOINT = cdpEndpoint();
-const LEASE_DIR = path.join(require('node:os').homedir(), '.browser-agent', 'ozon-auth-leases');
+function targetDirectory(endpoint) {
+  const home = process.env.HERMES_HOME;
+  if (!home || !path.isAbsolute(home)) throw Error('invalid_lease');
+  let dir = home;
+  for (const component of ['state', 'ozon-auth-browser-leases', `cdp-${endpoint.split(':').pop()}`, 'targets']) {
+    dir = path.join(dir, component);
+    if (fs.lstatSync(dir, {throwIfNoEntry:false})?.isSymbolicLink()) throw Error('invalid_lease');
+  }
+  return dir;
+}
 const validLease = x => typeof x === 'string' && /^[0-9a-f]{32}$/.test(x);
 const validTarget = x => typeof x === 'string' && /^[0-9a-fA-F]{1,64}$/.test(x);
 const marker = lease => 'about:blank#hermes-ozon-' + lease;
 
-async function connect() {
-  const version = await (await fetch(ENDPOINT + '/json/version', {signal:AbortSignal.timeout(5000)})).json();
+async function connect(endpoint) {
+  const version = await (await fetch(endpoint + '/json/version', {redirect:'error', signal:AbortSignal.timeout(5000)})).json();
   const url = new URL(version.webSocketDebuggerUrl);
-  if (url.protocol !== 'ws:' || url.hostname !== '127.0.0.1' || url.port !== new URL(ENDPOINT).port ||
+  if (url.protocol !== 'ws:' || url.hostname !== '127.0.0.1' || url.port !== new URL(endpoint).port ||
+      url.username || url.password || url.search || url.hash ||
       !url.pathname.startsWith('/devtools/browser/')) throw Error('unsafe_cdp_endpoint');
   const ws = new WebSocket(url.href);
   await new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(Error('cdp_timeout')),5000);
@@ -122,11 +129,13 @@ async function run(url,{client,lease,saveLease=()=>{},clearLease=()=>{}}) {
   }
 }
 
-async function cleanup(lease,suppliedId,client,{leaseDir=LEASE_DIR}={}) {
+async function cleanup(lease,suppliedId,client,{leaseDir=targetDirectory(cdpEndpoint())}={}) {
   if(!validLease(lease) || suppliedId && !validTarget(suppliedId)) throw Error('invalid_lease');
   const file=path.join(leaseDir,lease+'.json');
   let recorded='';
-  try {const obj=JSON.parse(fs.readFileSync(file,'utf8'));
+  try {
+    if (fs.lstatSync(file).isSymbolicLink()) throw Error('invalid_lease');
+    const obj=JSON.parse(fs.readFileSync(file,'utf8'));
     if(obj.lease!==lease||!validTarget(obj.targetId)||suppliedId&&suppliedId!==obj.targetId)
       throw Error('lease_mismatch');recorded=obj.targetId;
   }catch(e){if(e.code!=='ENOENT')throw e}
@@ -156,9 +165,9 @@ async function cleanup(lease,suppliedId,client,{leaseDir=LEASE_DIR}={}) {
   return {closed:true};
 }
 
-function saveLease(lease,target) {
-  fs.mkdirSync(LEASE_DIR,{recursive:true,mode:0o700});
-  const file=path.join(LEASE_DIR,lease+'.json');
+function saveLease(leaseDir,lease,target) {
+  fs.mkdirSync(leaseDir,{recursive:true,mode:0o700});
+  const file=path.join(leaseDir,lease+'.json');
   const fd=fs.openSync(file,'wx',0o600);
   try{fs.writeSync(fd,JSON.stringify({lease,targetId:target}));fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
 }
@@ -167,12 +176,14 @@ if(!module.parent){
   (async()=>{let client;try{
     const input=JSON.parse(fs.readFileSync(0,'utf8'));
     if(!validLease(input.lease))throw Error('invalid_lease');
-    client=await connect();
+    const endpoint = cdpEndpoint();
+    const leaseDir = targetDirectory(endpoint);
+    client=await connect(endpoint);
     const result=input.action==='cleanup'
-      ? await cleanup(input.lease,input.targetId||'',client)
+      ? await cleanup(input.lease,input.targetId||'',client,{leaseDir})
       : await run(input.url,{client,lease:input.lease,
-          saveLease:target=>saveLease(input.lease,target),
-          clearLease:()=>fs.unlinkSync(path.join(LEASE_DIR,input.lease+'.json'))});
+          saveLease:target=>saveLease(leaseDir,input.lease,target),
+          clearLease:()=>fs.unlinkSync(path.join(leaseDir,input.lease+'.json'))});
     process.stdout.write(JSON.stringify(result)+'\n');
   }catch(e){const code=['captcha','login_required','verification_required','auth_unavailable',
       'invalid_lease','url_refused'].includes(e.message)?e.message:'auth_unavailable';

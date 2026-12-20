@@ -88,6 +88,7 @@ Set non-secret runtime locations in the profile `.env` as appropriate:
 FIRECRAWL_API_URL=http://127.0.0.1:3002
 SEARXNG_URL=http://127.0.0.1:8080
 HERMES_PLAYWRIGHT_MODULE=/opt/firecrawl/src/apps/playwright-service-ts/node_modules/playwright
+HERMES_LOCAL_BROWSER_CDP_PORT=9224  # example only; match this profile’s browser.cdp_url
 HERMES_BROWSER_SEARCH_ENGINES=google,yandex
 # Replace with the actual assistant account; missing/wrong identity fails closed.
 HERMES_BROWSER_ACCOUNT_EMAIL=assistant@example.invalid
@@ -112,9 +113,9 @@ For an explicitly trusted FakeDNS router only, configure both core `security.fak
 
 ## Ozon and optional host adapters
 
-The authenticated Ozon adapter uses an explicitly owned loopback Chrome endpoint and exact-tab leases. Set `HERMES_OZON_CDP_URL=http://127.0.0.1:9224` to share the existing assistant browser; no second browser is required. The legacy default endpoint is `http://127.0.0.1:9228` for existing deployments, and the override accepts only a loopback HTTP origin with an explicit port; a cleared public product is **not** account access. Failed attestation requires a durable sanitized outbox event before any explicitly anonymous public fallback. Configure your own `human_action_target` and `human_action_novnc_url` plus an independently owned dispatcher; no room IDs, production cron or notifications are installed by this repository.
+The authenticated Ozon adapter uses an explicitly owned loopback Chrome endpoint and exact-tab leases. In a multiplex gateway or named profile, set a distinct `HERMES_LOCAL_BROWSER_CDP_PORT` in **each** profile (including the launch profile). The optional `HERMES_OZON_CDP_URL` must match `http://127.0.0.1:<port>` exactly; conflicting or absent profile ports fail closed. Only standalone single-profile installs without a configured local browser port retain the independent loopback override and legacy `:9228` default. See [deployment and lease migration](companions/DEPLOYMENT.md); a cleared public product is **not** account access. Failed attestation requires a durable sanitized outbox event before any explicitly anonymous public fallback. Configure your own `human_action_target` and `human_action_novnc_url` plus an independently owned dispatcher; no room IDs, production cron or notifications are installed by this repository.
 
-The optional disposable public adapter accepts only its five-cookie non-login seed schema. It never takes login cookies from the persistent profile. It needs an explicitly provisioned private anonymous seed and, for headed use, the appropriate display/Xauthority environment. `HERMES_OZON_CHROME`, `HERMES_OZON_PROXY` and `HERMES_OZON_PUBLIC_SEED` are deployment choices, not bundled state. Optional remote SSH adapters default off and require exact `HERMES_OZON_REMOTE_HOST` opt-in; local mode never needs an SSH identity. Sharing a router is not a new geographical exit.
+The single-profile-only disposable public adapter accepts only its five-cookie non-login seed schema. It never takes login cookies from the persistent profile. It needs an explicitly provisioned private anonymous seed and, for headed use, the appropriate display/Xauthority environment. `HERMES_OZON_CHROME`, `HERMES_OZON_PROXY` and `HERMES_OZON_PUBLIC_SEED` are deployment choices, not bundled state. Optional remote SSH adapters default off and require exact `HERMES_OZON_REMOTE_HOST` opt-in; local mode never needs an SSH identity. Sharing a router is not a new geographical exit.
 
 ## Tests and updates
 

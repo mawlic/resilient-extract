@@ -630,3 +630,242 @@ def test_explicit_local_browser_route_is_loaded(monkeypatch, explicit, fetch, ex
     monkeypatch.setattr(config, "load_config", lambda: {"web": {"resilient_extract": {
         "regional_browser_host": explicit, "regional_fetch_host": fetch}}}, raising=False)
     assert load_plugin_settings()["regional_browser_host"] == expected
+
+
+@pytest.fixture
+def multiplex(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import hermes_constants
+    from agent import secret_scope
+
+    monkeypatch.setenv('HERMES_OZON_CDP_URL', 'http://127.0.0.1:9224')
+    monkeypatch.setenv('HERMES_BROWSER_ACCOUNT_EMAIL', 'launch@example.invalid')
+    monkeypatch.setenv('HERMES_LOCAL_BROWSER_CDP_PORT', '9224')
+
+    @contextmanager
+    def serve(name, **settings):
+        home = tmp_path if name == 'default' else tmp_path / 'profiles' / name
+        home.mkdir(parents=True, exist_ok=True)
+        from hermes_cli import config
+        port = settings.get('HERMES_LOCAL_BROWSER_CDP_PORT')
+        monkeypatch.setattr(config, 'load_config', lambda: {'browser': {'cdp_url': f'http://127.0.0.1:{port}'}})
+        multi = secret_scope.set_multiplex_context(True)
+        token = hermes_constants.set_hermes_home_override(home)
+        scope = secret_scope.set_secret_scope(settings, profile_home=str(home))
+        try:
+            yield home
+        finally:
+            secret_scope.reset_secret_scope(scope)
+            hermes_constants.reset_hermes_home_override(token)
+            secret_scope.reset_multiplex_context(multi)
+    return serve
+
+
+def test_ozon_multiplex_timeout_and_janitor_are_bound_to_same_home_and_port(multiplex, monkeypatch):
+    from provider import AuthenticatedOzonAdapter
+    from ozon_lease_janitor import sweep
+    monkeypatch.setattr('provider.time.sleep', lambda _: None)
+    url = 'https://www.ozon.ru/product/fixture-123/'
+    calls = []
+    def runner(command, **kwargs):
+        calls.append(kwargs.get('env', {}))
+        if 'action' not in json.loads(kwargs['input']):
+            raise subprocess.TimeoutExpired(command, 27, stderr=b'OZON_TARGET:AAAA\n')
+        assert json.loads(kwargs['input'])['targetId'] == 'AAAA'
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({'closed': len(calls) == 4}).encode())
+
+    async def exercise(name, port):
+        calls.clear()
+        with multiplex(name, HERMES_LOCAL_BROWSER_CDP_PORT=port) as home:
+            adapter = AuthenticatedOzonAdapter(runner=runner)
+            rows = await asyncio.to_thread(adapter.extract_many, [url])
+            assert rows[url]['error']
+            assert len(calls) == 3
+            assert all(env.get('HERMES_OZON_CDP_URL') == f'http://127.0.0.1:{port}' for env in calls)
+            root = home / 'state/ozon-auth-browser-leases' / f'cdp-{port}'
+            pending, = root.glob('*.json')
+        with multiplex(name, HERMES_LOCAL_BROWSER_CDP_PORT='9333'):
+            assert sweep(authenticated=True, runner=runner) == {'failed': 0}
+            assert pending.exists() and len(calls) == 3
+        with multiplex(name, HERMES_LOCAL_BROWSER_CDP_PORT=port):
+            assert sweep(authenticated=True, runner=runner) == {'failed': 0}
+            assert not pending.exists() and len(calls) == 4
+            assert all(env['HERMES_HOME'] == str(home) and 'HERMES_BROWSER_ACCOUNT_EMAIL' not in env
+                       and 'HERMES_OZON_REMOTE_HOST' not in env and env == calls[0] for env in calls)
+
+    for name, port in [('default', '9226'), ('one', '9223'), ('two', '9224'),
+                       ('three', '9222'), ('shared', '9225')]:
+        asyncio.run(exercise(name, port))
+
+
+@pytest.mark.parametrize('settings', [
+    {}, {'HERMES_LOCAL_BROWSER_CDP_PORT': '99999'},
+    {'HERMES_LOCAL_BROWSER_CDP_PORT': '9223', 'HERMES_OZON_CDP_URL': 'http://127.0.0.1:9224'},
+    {'HERMES_LOCAL_BROWSER_CDP_PORT': '9223', 'HERMES_OZON_CDP_URL': 'http://example.org:9223'},
+])
+def test_ozon_refuses_ambiguous_multiplex_browser_before_io(multiplex, settings):
+    from provider import AuthenticatedOzonAdapter
+    with multiplex('other', **settings) as home:
+        with pytest.raises(ValueError):
+            AuthenticatedOzonAdapter(runner=lambda *a, **k: pytest.fail('must not spawn')).sweep_leases()
+        assert not (home / 'state').exists()
+
+
+def test_ozon_rejects_reuse_by_another_profile(multiplex):
+    from provider import AuthenticatedOzonAdapter
+    with multiplex('owner', HERMES_LOCAL_BROWSER_CDP_PORT='9224') as owner:
+        adapter = AuthenticatedOzonAdapter()
+    with multiplex('other', HERMES_LOCAL_BROWSER_CDP_PORT='9223'):
+        with pytest.raises(ValueError):
+            adapter.sweep_leases()
+        assert not (owner / 'state').exists()
+
+
+@pytest.mark.parametrize('configured, expected', [(None, '9228'), ('http://127.0.0.1:9224', '9224')])
+def test_ozon_single_profile_compatibility(monkeypatch, configured, expected):
+    from provider import AuthenticatedOzonAdapter
+    if configured:
+        monkeypatch.setenv('HERMES_OZON_CDP_URL', configured)
+    else:
+        monkeypatch.delenv('HERMES_OZON_CDP_URL', raising=False)
+    calls = []
+    def runner(command, **kwargs):
+        calls.append(kwargs.get('env', {}).get('HERMES_OZON_CDP_URL'))
+        return subprocess.CompletedProcess(command, 0, stdout=b'{"closed":true,"error":"login_required"}', stderr=b'')
+    AuthenticatedOzonAdapter(runner=runner).extract_many(['https://www.ozon.ru/'])
+    assert calls == ['http://127.0.0.1:' + expected] * 2
+
+
+def test_ozon_config_error_is_terminal_per_url_without_fallback_or_ticket(multiplex, monkeypatch):
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: pytest.fail('must not spawn'))
+    public = StubBackend('firecrawl')
+    provider = ResilientExtractProvider(primary_provider=public, regional_browser_host='local',
+        authenticated_extract_domains=['ozon.ru'], human_action_notifier=lambda *_: pytest.fail('no ticket'))
+    with multiplex('other'):
+        failed, healthy = asyncio.run(provider.extract(['https://www.ozon.ru/', 'https://example.org/']))
+        assert failed['error'] and not failed['content']
+        assert healthy['content'] and public.calls == ['https://example.org/']
+
+
+@pytest.mark.parametrize('failure', ['symlink', 'invalid_lease', 'cleanup', 'worker_exit'])
+def test_ozon_ownership_failure_never_grants_ticket_or_anonymous_fallback(multiplex, tmp_path, monkeypatch, failure):
+    from human_action import HumanActionOutbox
+    from provider import AuthenticatedOzonAdapter
+    monkeypatch.setattr('provider.time.sleep', lambda _: None)
+    url = 'https://www.ozon.ru/product/fixture-123/'
+    public = StubBackend('firecrawl')
+    outbox = HumanActionOutbox(tmp_path / 'outbox.sqlite', tmp_path / 'kanban.db')
+
+    def runner(command, **kwargs):
+        if failure == 'symlink':
+            pytest.fail('must not launch with a foreign lease')
+        if json.loads(kwargs['input']).get('action') == 'cleanup':
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps({'closed': failure != 'cleanup'}).encode())
+        # A nonzero Node exit can represent an unverified close, not an account verdict.
+        code = {'cleanup': 'login_required', 'worker_exit': 'auth_unavailable'}.get(failure, failure)
+        return subprocess.CompletedProcess(command, int(failure != 'cleanup'),
+                                           stdout=json.dumps({'error': code}).encode(), stderr=b'')
+
+    with multiplex('one', HERMES_LOCAL_BROWSER_CDP_PORT='9223') as home:
+        root = home / 'state/ozon-auth-browser-leases/cdp-9223'
+        if failure == 'symlink':
+            root.mkdir(mode=0o700, parents=True)
+            (root / ('f' * 32 + '.json')).symlink_to(tmp_path / 'foreign.json')
+        provider = ResilientExtractProvider(primary_provider=public, regional_browser_host='local',
+            regional_browser_adapter=AuthenticatedOzonAdapter(runner=runner),
+            authenticated_extract_domains=['ozon.ru'], human_action_notifier=outbox.enqueue)
+        row, = asyncio.run(provider.extract([url]))
+        assert public.calls == []
+        assert row['error'] and not row['content'] and not row.get('human_action')
+        assert not any(outbox.has_active_ticket(url, k) for k in ('auth_unavailable', 'login_required'))
+        if failure in ('symlink', 'cleanup'):
+            assert list(root.glob('*.json'))
+
+
+@pytest.mark.parametrize('failure', ['create', 'environment', 'cleanup'])
+def test_local_browser_ownership_failure_is_not_an_auth_failure(tmp_path, monkeypatch, failure):
+    import importlib.util
+    from human_action import HumanActionOutbox
+    path = ROOT.parent / 'local_browser/provider.py'
+    if not path.exists():
+        path = ROOT / 'companions/local_browser/provider.py'
+    spec = importlib.util.spec_from_file_location('fixture_browser', path)
+    assert spec is not None and spec.loader is not None
+    browser = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(browser)
+
+    def reject(*args):
+        raise ValueError('unsafe lease')
+
+    if failure == 'create':
+        monkeypatch.setattr(browser._tab_lease, 'create_lease', reject)
+    elif failure == 'environment':
+        monkeypatch.setattr(browser, '_worker_env', reject)
+    monkeypatch.setattr(browser._tab_lease, 'reap_lease', lambda _: failure != 'cleanup')
+
+    def run(command, **kwargs):
+        if failure != 'cleanup':
+            pytest.fail('must not spawn')
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({
+            'error': 'Login required', 'human_action': 'login_required'}))
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    monkeypatch.setattr(browser, '_enqueue_auth_failure', lambda *_: pytest.fail('no ticket'))
+    public = StubBackend('firecrawl')
+    outbox = HumanActionOutbox(tmp_path / 'outbox.sqlite', tmp_path / 'kanban.db')
+    url = 'https://www.google.com/page'
+    provider = ResilientExtractProvider(primary_provider=public, secondary_provider=browser.LocalBrowserProvider(),
+        authenticated_extract_domains=['google.com'], human_action_notifier=outbox.enqueue)
+    row, = asyncio.run(provider.extract([url]))
+    assert public.calls == []
+    assert row['error'] and not row['content'] and not row.get('human_action')
+    assert not outbox.has_active_ticket(url, 'auth_unavailable')
+
+
+@pytest.mark.parametrize('route', ['legacy-local', 'ssh', 'ephemeral'])
+def test_legacy_browser_and_shared_seed_unavailable_under_multiplex(multiplex, route):
+    from provider import RegionalBrowserAdapter, EphemeralOzonAdapter
+    def forbidden(*args, **kwargs):
+        pytest.fail('must not launch legacy CDP or read a shared seed')
+    with multiplex('other', HERMES_LOCAL_BROWSER_CDP_PORT='9223'):
+        with pytest.raises(ValueError):
+            adapter = (EphemeralOzonAdapter(runner=forbidden) if route == 'ephemeral' else
+                       RegionalBrowserAdapter(host='fixture@fixture-host', local=route == 'legacy-local',
+                                              runner=forbidden))
+            adapter.extract_many(['https://www.ozon.ru/'])
+
+
+@pytest.mark.parametrize('store, options', [('ozon-browser-leases', {}), ('ozon-kz-browser-leases', {'local': True}),
+                                            ('ozon-auth-browser-leases', {'authenticated': True})])
+def test_janitor_reports_unscoped_leases_but_never_replays_them(multiplex, store, options):
+    from ozon_lease_janitor import sweep
+    with multiplex('other', HERMES_LOCAL_BROWSER_CDP_PORT='9223') as home:
+        root = home / 'state' / store
+        root.mkdir(parents=True, mode=0o700)
+        lease = root / ('d' * 32 + '.json')
+        lease.write_text(json.dumps({'lease':'d' * 32, 'targetId':'AAAA', 'contextId':'AAAA'}))
+        assert sweep(runner=lambda *a, **k: pytest.fail('must not spawn'), **options) == {'failed': 1}
+        assert lease.exists()
+
+
+def test_ozon_refuses_aliased_state_before_creating_a_lease(multiplex, tmp_path):
+    from provider import AuthenticatedOzonAdapter
+    other = tmp_path / 'other'
+    other.mkdir()
+    with multiplex('one', HERMES_LOCAL_BROWSER_CDP_PORT='9223') as home:
+        (home / 'state').symlink_to(other, target_is_directory=True)
+        with pytest.raises(ValueError):
+            AuthenticatedOzonAdapter().sweep_leases()
+    assert not list(other.iterdir())
+
+
+def test_janitor_never_follows_lease_symlinks(multiplex, tmp_path):
+    from ozon_lease_janitor import sweep
+    with multiplex('one', HERMES_LOCAL_BROWSER_CDP_PORT='9223') as home:
+        root = home / 'state/ozon-auth-browser-leases/cdp-9223'
+        root.mkdir(mode=0o700, parents=True)
+        other = tmp_path / 'other.json'
+        other.write_text(json.dumps({'lease': 'f' * 32, 'targetId': 'AAAA'}))
+        (root / ('f' * 32 + '.json')).symlink_to(other)
+        assert sweep(authenticated=True, runner=lambda *a, **k: pytest.fail('must not spawn')) == {'failed': 1}
+        assert other.exists()

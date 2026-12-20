@@ -26,11 +26,45 @@ _SUFFIX = ".txt"
 _OPENER = build_opener(ProxyHandler({}))  # A localhost CDP call must not use a proxy.
 
 
+def isolated_profile() -> bool:
+    """Named standalone janitors also run outside the gateway's routing scope."""
+    from agent.secret_scope import serves_routed_profile
+    return serves_routed_profile() or get_hermes_home().parent.name == "profiles"
+
+
+def browser_setting(key: str) -> str | None:
+    from agent.secret_scope import current_secret_scope, current_secret_scope_home, is_multiplex_active
+    from hermes_cli.config import load_env
+    from hermes_constants import hermes_home_key
+
+    scope = current_secret_scope()
+    stamp = current_secret_scope_home()
+    if (stamp and hermes_home_key(stamp) != hermes_home_key(get_hermes_home())) or (
+            is_multiplex_active() and scope is None):
+        raise ValueError("Missing or inconsistent browser profile scope")
+    # A missing or explicitly blank key must never reveal the launcher's value.
+    if (get_hermes_home() / ".env").is_symlink():
+        raise ValueError("Browser profile environment must not be a symlink")
+    dotenv = load_env()
+    if key in dotenv:
+        return dotenv[key]
+    if scope is not None and key in scope:
+        return scope[key]
+    return None if isolated_profile() else os.environ.get(key)
+
+
 def cdp_port() -> str:
-    from hermes_cli.config import get_env_value_prefer_dotenv
-    port = get_env_value_prefer_dotenv(_PORT_KEY)
+    from agent.secret_scope import is_multiplex_active
+    from hermes_cli.config import load_config
+    port = browser_setting(_PORT_KEY)
+    expected = load_config().get("browser", {}).get("cdp_url")
+    scoped = is_multiplex_active() or isolated_profile()
     if port is None:
-        return _DEFAULT_PORT
+        if scoped:
+            raise ValueError(f"Missing profile {_PORT_KEY}")
+        port = _DEFAULT_PORT
+    if (scoped or expected) and expected != f"http://127.0.0.1:{port}":
+        raise ValueError("Profile browser endpoint mismatch")
     if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
         raise ValueError(f"Invalid {_PORT_KEY}: expected a TCP port")
     return port
@@ -40,17 +74,25 @@ def cdp_http() -> str:
     return f"http://127.0.0.1:{cdp_port()}"
 
 
-def scoped_lease_directory(name: str) -> Path:
-    port = cdp_port()
+def validate_lease_root(root: Path) -> None:
+    home = get_hermes_home()
+    if root.resolve() != home.resolve() / root.relative_to(home):
+        raise ValueError("Browser lease path contains a symlink")
+
+
+def scoped_lease_directory(name: str, *, port: str | None = None) -> Path:
+    if port is None:
+        port = cdp_port()
     root = Path(get_hermes_home()) / "state" / name
-    if port != _DEFAULT_PORT:
+    if port != _DEFAULT_PORT or isolated_profile():
         root = root / f"cdp-{port}"
+    validate_lease_root(root)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     return root
 
 
-def lease_directory() -> Path:
-    return scoped_lease_directory("web-browser-tab-leases")
+def lease_directory(*, port: str | None = None) -> Path:
+    return scoped_lease_directory("web-browser-tab-leases", port=port)
 
 
 def create_lease() -> Path:
@@ -70,8 +112,8 @@ def _recorded_ids(path: Path) -> list[str]:
     return list(dict.fromkeys(lines))
 
 
-def _targets() -> set[str]:
-    with _OPENER.open(cdp_http() + "/json/list", timeout=4) as response:
+def _targets(endpoint: str) -> set[str]:
+    with _OPENER.open(endpoint + "/json/list", timeout=4) as response:
         rows = json.load(response)
     return {row["id"] for row in rows if row.get("type") == "page" and _PATTERN.fullmatch(row.get("id", ""))}
 
@@ -96,12 +138,13 @@ def close_owned_target(target_id: str) -> bool:
     if not isinstance(target_id, str) or not _PATTERN.fullmatch(target_id):
         return False
     try:
-        if target_id not in _targets():
+        endpoint = cdp_http()
+        if target_id not in _targets(endpoint):
             return True
-        with _OPENER.open(cdp_http() + '/json/close/' + target_id, timeout=4) as response:
+        with _OPENER.open(endpoint + '/json/close/' + target_id, timeout=4) as response:
             response.read(100)
         for _ in range(4):
-            if target_id not in _targets():
+            if target_id not in _targets(endpoint):
                 return True
             time.sleep(0.2)
     except (OSError, ValueError, KeyError, TypeError):
@@ -115,18 +158,23 @@ def reap_lease(path: Path) -> bool:
     False leaves the file in place for the next janitor tick. No other page is
     inspected or closed. All callers must supply a path from lease_directory().
     """
-    root = lease_directory()
+    try:
+        port = cdp_port()
+        root = lease_directory(port=port)
+        endpoint = f"http://127.0.0.1:{port}"
+    except (OSError, ValueError):
+        return False
     if path.parent != root or not path.name.startswith(_PREFIX) or not path.name.endswith(_SUFFIX):
         return False
     try:
         held = transferred_target()
         owned = [target for target in _recorded_ids(path) if target != held]
         for target_id in owned:
-            if target_id in _targets():
-                with _OPENER.open(cdp_http() + "/json/close/" + target_id, timeout=4) as response:
+            if target_id in _targets(endpoint):
+                with _OPENER.open(endpoint + "/json/close/" + target_id, timeout=4) as response:
                     response.read(100)
         for _ in range(4):
-            if not (set(owned) & _targets()):
+            if not (set(owned) & _targets(endpoint)):
                 path.unlink()
                 return True
             time.sleep(0.2)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import functools
+import importlib.util
 import ipaddress
 import inspect
 import json
@@ -254,7 +256,8 @@ class RegionalBrowserAdapter:
         self._runner = runner or subprocess.run
         if lease_dir is None:
             name = "ozon-kz-browser-leases" if local else "ozon-browser-leases"
-            lease_dir = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")) / "state" / name
+            from hermes_constants import get_hermes_home
+            lease_dir = get_hermes_home() / "state" / name
         self._lease_dir = Path(lease_dir)
 
     def _command(self):
@@ -270,6 +273,8 @@ class RegionalBrowserAdapter:
         return json.dumps({**({"mode": "kz-local"} if self._local else {}), **fields}).encode()
 
     def _prepare(self):
+        if not self._authenticated and _browser_profile().isolated_profile():
+            raise ValueError("Legacy dedicated browsers are not profile-local")
         self._lease_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self._lease_dir.is_symlink() or self._lease_dir.stat().st_mode & 0o077:
             raise OSError("unsafe Ozon lease directory permissions")
@@ -315,6 +320,8 @@ class RegionalBrowserAdapter:
         failed = 0
         for path in self._lease_dir.glob("*.json"):
             try:
+                if path.is_symlink():
+                    raise ValueError("unsafe Ozon lease")
                 lease = json.loads(path.read_text(encoding="utf-8"))
                 field = "contextId" if self._local else "targetId"
                 pattern = r"[A-Za-z0-9_-]{0,128}" if self._local else r"[0-9a-fA-F]{0,64}"
@@ -384,7 +391,7 @@ class RegionalBrowserAdapter:
                     results[url] = {"url": url, "title": "", "content": "",
                                     "error": f"Regional browser failed ({safe_code})",
                                     **({"human_action": safe_code} if self._authenticated
-                                       and safe_code in HUMAN_ACTION_KINDS else {})}
+                                       and not proc.returncode and safe_code in HUMAN_ACTION_KINDS else {})}
                     continue
                 if self._authenticated and payload.get("authenticated") is not True:
                     results[url] = {"url": url, "title": "", "content": "",
@@ -398,8 +405,7 @@ class RegionalBrowserAdapter:
                 if isinstance(exc, subprocess.TimeoutExpired):
                     stderr = exc.stderr or b""
                 results[url] = {"url": url, "title": "", "content": "",
-                                "error": f"Regional browser failed ({type(exc).__name__})",
-                                **({"human_action": "auth_unavailable"} if self._authenticated else {})}
+                                "error": f"Regional browser failed ({type(exc).__name__})"}
             finally:
                 target_id = self._target_id(stderr, self._local)
                 if target_id:
@@ -414,7 +420,43 @@ class RegionalBrowserAdapter:
                     self._forget(lease_path)
                 else:
                     logger.warning("Ozon tab cleanup pending for lease %s", token)
+                    if self._authenticated:
+                        results[url] = {"url": url, "title": "", "content": "",
+                                        "error": "Regional browser pending tab cleanup"}
         return results
+
+
+@functools.cache
+def _browser_profile():
+    """Use the same routing policy in a source checkout and an installed sibling pair."""
+    root = Path(__file__).resolve().parent
+    path = root / "companions/local_browser/web_tab_lease.py"
+    if not path.is_file():
+        path = root.parent / "local_browser/web_tab_lease.py"
+    spec = importlib.util.spec_from_file_location("ozon_browser_profile", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("Local browser profile helper unavailable")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper
+
+
+def _ozon_binding() -> tuple[Path, str]:
+    from hermes_constants import get_hermes_home
+    profile = _browser_profile()
+    endpoint = profile.browser_setting("HERMES_OZON_CDP_URL")
+    if profile.isolated_profile() or profile.browser_setting("HERMES_LOCAL_BROWSER_CDP_PORT") is not None:
+        port = profile.cdp_port()
+        if endpoint is not None and endpoint not in (f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}/"):
+            raise ValueError("Ozon endpoint does not match the profile browser")
+    else:
+        # Only legacy single-profile deployments may use an independent browser.
+        match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/?",
+                             endpoint if endpoint is not None else "http://127.0.0.1:9228")
+        if not match or int(match[1]) > 65535:
+            raise ValueError("Invalid Ozon loopback endpoint")
+        port = match[1]
+    return get_hermes_home(), port
 
 
 class AuthenticatedOzonAdapter(RegionalBrowserAdapter):
@@ -423,11 +465,25 @@ class AuthenticatedOzonAdapter(RegionalBrowserAdapter):
     _uses_ssh = False
 
     def __init__(self, *, runner=None, lease_dir=None):
-        root = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
-        super().__init__(host="", runner=runner, local=False,
-                         lease_dir=lease_dir or root / "state" / "ozon-auth-browser-leases")
+        self._binding = home, port = _ozon_binding()
+        directory = home / "state/ozon-auth-browser-leases" / f"cdp-{port}"
+        self._profile_leases = lease_dir is None or Path(lease_dir) == directory
+        if not self._profile_leases and _browser_profile().isolated_profile():
+            raise ValueError("Unscoped Ozon lease directory")
+        # Native Node CDP uses no credentials, Playwright, HOME or inherited Node options.
+        # Freeze the same binding for navigation, timeout retries and janitor cleanup.
+        env = {"HERMES_HOME": str(home), "HERMES_OZON_CDP_URL": f"http://127.0.0.1:{port}"}
+        super().__init__(host="", runner=functools.partial(runner or subprocess.run, env=env),
+                         local=False, lease_dir=lease_dir or directory)
         self._authenticated = True
         self._route = "kz-auth-ozon-cdp"
+
+    def _prepare(self):
+        if self._binding != _ozon_binding():
+            raise ValueError("Ozon browser profile changed")
+        if self._profile_leases:
+            _browser_profile().validate_lease_root(self._lease_dir / "targets")
+        super()._prepare()
 
     def _command(self):
         return [(os.environ.get("LOCAL_BROWSER_NODE") or shutil.which("node") or "node"),
@@ -461,10 +517,12 @@ class EphemeralOzonAdapter:
 
     def __init__(self, *, runner=None, lease_dir=None):
         self._runner = runner or _run_owned_ozon
-        self._lock_dir = Path(lease_dir or Path(os.environ.get(
-            "HERMES_HOME", Path.home() / ".hermes")) / "state" / "ozon-kz-browser-leases")
+        from hermes_constants import get_hermes_home
+        self._lock_dir = Path(lease_dir or get_hermes_home() / "state/ozon-kz-browser-leases")
 
     def extract_many(self, urls: List[str]) -> Dict[str, Dict[str, Any]]:
+        if _browser_profile().isolated_profile():
+            raise ValueError("Shared Ozon public seed is not profile-local")
         self._lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self._lock_dir.is_symlink() or self._lock_dir.stat().st_mode & 0o077:
             raise OSError("unsafe Ozon lease directory permissions")
@@ -1712,10 +1770,13 @@ class ResilientExtractProvider(WebSearchProvider):
                                 "error": "Authenticated browser route unavailable"}
         if ozon:
             if self._regional_browser_host == "local" or self._regional_browser_adapter is not None:
-                adapter = self._regional_browser_adapter or AuthenticatedOzonAdapter()
                 try:
+                    adapter = self._regional_browser_adapter or AuthenticatedOzonAdapter()
                     rows = await asyncio.to_thread(adapter.extract_many, [url])
                     item = rows.get(url) or item
+                except (ValueError, ImportError, OSError):
+                    # No browser binding or safe lease: not a login failure or fallback grant.
+                    return {**item, "backend_used": "none", "attempted_backends": []}
                 except Exception as exc:
                     logger.warning("Authenticated Ozon route failed: %s", type(exc).__name__)
         else:
@@ -1723,7 +1784,8 @@ class ResilientExtractProvider(WebSearchProvider):
             if provider is not None and getattr(provider, "name", None) == "local-browser":
                 item = (await self._call_provider(provider, [url], **kwargs))[0]
                 if (item.get("error") and not item.get("human_action") and
-                        item.get("error_code") in {"worker_error", "navigation_timeout",
+                        item.get("error_code") in {"tab_ownership_unavailable", "worker_spawn_error",
+                                                   "worker_error", "navigation_timeout",
                                                    "navigation_error", "cdp_unavailable",
                                                    "news_unresolved"}):
                     item["backend_used"] = backend
@@ -1753,6 +1815,12 @@ class ResilientExtractProvider(WebSearchProvider):
                     and self._requires_auth(str(item.get("url") or "")))
         if not verified:
             action = item.get("human_action")
+            # Lease sweep/cleanup failures are results, not just exceptions. Only
+            # an explicit account verdict permits a ticket on the Ozon route.
+            if ozon and action not in HUMAN_ACTION_KINDS:
+                return {"url": url, "title": "", "content": "",
+                        "error": str(item.get("error") or "Authenticated session not verified"),
+                        "backend_used": backend, "attempted_backends": [backend]}
             if action not in HUMAN_ACTION_KINDS:
                 action = "auth_unavailable"
             item = {"url": url, "title": "", "content": "",
