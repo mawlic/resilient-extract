@@ -7,15 +7,23 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from provider import RegionalBrowserAdapter, AuthenticatedOzonAdapter
+from hermes_constants import get_hermes_home
+from provider import RegionalBrowserAdapter, AuthenticatedOzonAdapter, _browser_profile
 
 
 def sweep(*, lease_dir=None, runner=None, local=False, authenticated=False):
+    state = get_hermes_home() / "state"
     if authenticated:
-        return AuthenticatedOzonAdapter(lease_dir=lease_dir, runner=runner).sweep_leases()
-    host = os.environ.get("HERMES_OZON_REMOTE_HOST", "")
-    if not local and not host:
-        root = Path(lease_dir or Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")) / "state/ozon-browser-leases")
+        result = AuthenticatedOzonAdapter(lease_dir=lease_dir, runner=runner).sweep_leases()
+        if lease_dir is None:
+            # Pre-upgrade records have no endpoint provenance. Report but never replay.
+            result["failed"] += len(list((state / "ozon-auth-browser-leases").glob("*.json")))
+        return result
+    isolated = _browser_profile().isolated_profile()
+    host = "" if isolated else os.environ.get("HERMES_OZON_REMOTE_HOST", "")
+    if isolated or (not local and not host):
+        name = "ozon-kz-browser-leases" if local else "ozon-browser-leases"
+        root = state / name if isolated else Path(lease_dir or state / name)
         return {"failed": 1 if root.is_symlink() else len(list(root.glob("*.json")))}
     return RegionalBrowserAdapter(host=host, lease_dir=lease_dir,
                                   runner=runner, local=local).sweep_leases()

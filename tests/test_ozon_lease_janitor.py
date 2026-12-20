@@ -34,7 +34,8 @@ def test_janitor_isolates_each_store_failure(monkeypatch, capsys, broken):
             return {"failed": 0}
 
     monkeypatch.setitem(sys.modules, "provider", types.SimpleNamespace(
-        RegionalBrowserAdapter=Regional, AuthenticatedOzonAdapter=Authenticated))
+        RegionalBrowserAdapter=Regional, AuthenticatedOzonAdapter=Authenticated,
+        _browser_profile=lambda: types.SimpleNamespace(isolated_profile=lambda: False)))
     with pytest.raises(SystemExit) as exit_info:
         runpy.run_path(str(SCRIPT), run_name="__main__")
     assert exit_info.value.code == 1

@@ -39,14 +39,27 @@ _handoff_spec.loader.exec_module(_handoff)
 _CHALLENGES = ("just a moment", "checking your browser", "verify you are human", "you've been blocked", "подтвердите, что запросы отправляли вы")
 # Signed-in cursor state is process-local only: never disk cache, logs, tool
 # response, URL, command-line argument, or shared browser-independent context.
-_REDDIT_CONTINUATIONS: dict[str, tuple[float, str, dict]] = {}
+_REDDIT_CONTINUATIONS: dict[tuple[Path, str, str], tuple[float, str, dict]] = {}
 _REDDIT_CONTINUATION_LOCK = threading.Lock()
 # Shared across search, extraction and all concurrent composite-provider calls
 # in this gateway process. Per-request semaphores do not cap batch-wide CDP fan-out.
 _BROWSER_WORKER_SLOTS = threading.BoundedSemaphore(2)
 
 
-def _remember_reddit_continuation(url: str, state: dict) -> str:
+def _reddit_binding() -> tuple[Path, str]:
+    from hermes_constants import get_hermes_home
+    return get_hermes_home(), _tab_lease.cdp_port()
+
+
+def _reddit_binding_matches(binding: tuple[Path, str]) -> bool:
+    try:
+        return _reddit_binding() == binding
+    except (ImportError, OSError, ValueError):
+        return False
+
+
+def _remember_reddit_continuation(url: str, state: dict, binding: tuple[Path, str] | None = None) -> str:
+    binding = binding or _reddit_binding()
     token = secrets.token_urlsafe(24)
     with _REDDIT_CONTINUATION_LOCK:
         now = time.monotonic()
@@ -56,13 +69,14 @@ def _remember_reddit_continuation(url: str, state: dict) -> str:
         if len(_REDDIT_CONTINUATIONS) >= 8:
             oldest = min(_REDDIT_CONTINUATIONS, key=lambda key: _REDDIT_CONTINUATIONS[key][0])
             del _REDDIT_CONTINUATIONS[oldest]
-        _REDDIT_CONTINUATIONS[token] = (now, url, state)
+        _REDDIT_CONTINUATIONS[(*binding, token)] = (now, url, state)
     return token
 
 
-def _get_reddit_continuation(token: str, url: str) -> dict | None:
+def _get_reddit_continuation(token: str, url: str, binding: tuple[Path, str] | None = None) -> dict | None:
+    binding = binding or _reddit_binding()
     with _REDDIT_CONTINUATION_LOCK:
-        saved = _REDDIT_CONTINUATIONS.get(token)
+        saved = _REDDIT_CONTINUATIONS.get((*binding, token))
         return saved[2] if saved and saved[1] == url and time.monotonic() - saved[0] <= 1200 else None
 
 
@@ -207,20 +221,29 @@ def _worker_env(lease_path: Path) -> dict[str, str]:
     from hermes_constants import get_hermes_home
     from terminal_backends.local import served_profile_child_env
     child_env = served_profile_child_env(target_home=get_hermes_home(), inherit_credentials=False)
-    # Reuse the accepted local Firecrawl Playwright runtime; the gateway's
-    # restricted child environment does not inherit Node's module search path.
-    from hermes_cli.config import get_env_value_prefer_dotenv
-    module = get_env_value_prefer_dotenv("HERMES_PLAYWRIGHT_MODULE")
+    # Credential scrubbing alone does not strip launch-profile browser settings.
+    for key in list(child_env):
+        if key.startswith(("HERMES_OZON_", "HERMES_BROWSER_")):
+            del child_env[key]
+    for key in ("HERMES_BROWSER_ACCOUNT_EMAIL", "HERMES_BROWSER_FAKE_IP_RANGES",
+                "HERMES_BROWSER_SEARCH_ENGINES"):
+        value = _tab_lease.browser_setting(key)
+        if value:
+            child_env[key] = value
+    module = _tab_lease.browser_setting("HERMES_PLAYWRIGHT_MODULE")
     if module and Path(module).is_absolute():
         child_env["HERMES_PLAYWRIGHT_MODULE"] = module
     else:
         child_env.pop("HERMES_PLAYWRIGHT_MODULE", None)
-    child_env["HERMES_LOCAL_BROWSER_CDP_PORT"] = _tab_lease.cdp_port()
+    port = _tab_lease.cdp_port()
+    if lease_path.parent != _tab_lease.lease_directory(port=port):
+        raise ValueError("Browser lease does not belong to this profile and port")
+    child_env["HERMES_LOCAL_BROWSER_CDP_PORT"] = port
     child_env["HERMES_WEB_TAB_LEASE"] = str(lease_path)
     # Pass only the collector's non-secret counter destination, never arbitrary
     # file paths or the rest of the parent credential environment.
     child_env.pop("HERMES_REDDIT_METER_FILE", None)
-    meter = os.environ.get("HERMES_REDDIT_METER_FILE")
+    meter = None if _tab_lease.isolated_profile() else os.environ.get("HERMES_REDDIT_METER_FILE")
     if meter:
         try:
             candidate = Path(meter)
@@ -252,14 +275,17 @@ def _wait_for_cdp() -> bool:
 
 
 def _worker(action: str, value: str, resume: dict | None = None,
-            content_offset: int | None = None, max_requests: int | None = None) -> dict:
+            content_offset: int | None = None, max_requests: int | None = None,
+            binding: tuple[Path, str] | None = None) -> dict:
     with _BROWSER_WORKER_SLOTS:
-        return _run_worker(action, value, resume, content_offset, max_requests)
+        if binding is not None and not _reddit_binding_matches(binding):
+            return {"error": "Reddit browser changed while queued", "error_code": "invalid_continuation"}
+        return _run_worker(action, value, resume, content_offset, max_requests, binding=binding)
 
 
 def _run_worker(action: str, value: str, resume: dict | None = None,
                 content_offset: int | None = None, max_requests: int | None = None, *,
-                expected_epoch: int | None = None) -> dict:
+                expected_epoch: int | None = None, binding: tuple[Path, str] | None = None) -> dict:
     from hermes_constants import get_hermes_home
     home = Path(get_hermes_home())
     lease_state = _handoff.lease_state(home)
@@ -274,7 +300,7 @@ def _run_worker(action: str, value: str, resume: dict | None = None,
         lease_path = _tab_lease.create_lease()
     except (OSError, ImportError, ValueError) as exc:
         logger.warning("Local browser tab lease unavailable: %s", type(exc).__name__)
-        return {"error": "Local browser tab ownership unavailable"}
+        return {"error": "Local browser tab ownership unavailable", "error_code": "tab_ownership_unavailable"}
     try:
         payload = ({"resume": resume, "contentOffset": content_offset, "maxRequests": max_requests}
                    if content_offset is not None or max_requests is not None else resume)
@@ -282,6 +308,10 @@ def _run_worker(action: str, value: str, resume: dict | None = None,
                   ["options"] if content_offset is not None or max_requests is not None
                   else ["resume"] if resume is not None else [])
         child_env = _worker_env(lease_path)
+        if binding is not None and (child_env.get("HERMES_HOME") != str(binding[0]) or
+                                    child_env.get("HERMES_LOCAL_BROWSER_CDP_PORT") != binding[1] or
+                                    not _reddit_binding_matches(binding)):
+            return {"error": "Reddit worker binding mismatch", "error_code": "invalid_continuation"}
         child_env.pop('HERMES_SEARCH_HANDOFF', None)
         if action == 'search' and config:
             child_env['HERMES_SEARCH_HANDOFF'] = '1'
@@ -313,22 +343,26 @@ def _run_worker(action: str, value: str, resume: dict | None = None,
             else:
                 reason = "worker exited unexpectedly"
                 code = "worker_error"
-            return {"error": f"Local browser {action} failed: {reason}", "error_code": code,
-                    **({"error_stage": stage} if stage in ("cdp_attach", "cdp_target_closed", "reddit_shell") else {}),
-                    **({"error_reason": detail} if stage == "reddit_shell" and detail in _SHELL_ERROR_REASONS else {})}
-        result = json.loads(proc.stdout[:8000000])
-        candidate = result.pop('handoff', None)
-        if action == 'search' and config and not result.get('results') and isinstance(candidate, dict):
-            result['human_action_pending'] = _stage_search_handoff(home, value, candidate, lease_path, lease_state)
-        return result
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+            result = {"error": f"Local browser {action} failed: {reason}", "error_code": code,
+                      **({"error_stage": stage} if stage in ("cdp_attach", "cdp_target_closed", "reddit_shell") else {}),
+                      **({"error_reason": detail} if stage == "reddit_shell" and detail in _SHELL_ERROR_REASONS else {})}
+        else:
+            result = json.loads(proc.stdout[:8000000])
+            candidate = result.pop('handoff', None)
+            if action == 'search' and config and not result.get('results') and isinstance(candidate, dict):
+                result['human_action_pending'] = _stage_search_handoff(home, value, candidate, lease_path, lease_state)
+    except (OSError, ImportError, subprocess.TimeoutExpired, ValueError) as exc:
         codes = {subprocess.TimeoutExpired: "worker_timeout", json.JSONDecodeError: "worker_protocol_error"}
         code = next((value for kind, value in codes.items() if isinstance(exc, kind)), "worker_spawn_error")
         logger.warning("Local browser %s failed: %s", action, code)
-        return {"error": f"Local browser {action} failed: {code}", "error_code": code}
+        result = {"error": f"Local browser {action} failed: {code}", "error_code": code}
     finally:
-        if not _tab_lease.reap_lease(lease_path):
+        reaped = _tab_lease.reap_lease(lease_path)
+        if not reaped:
             logger.warning("Local browser owned tab cleanup deferred to janitor (lease %s)", lease_path.name)
+    if not reaped and action == "extract" and _attestation_site(value):
+        return {"error": "Local browser pending tab cleanup", "error_code": "tab_ownership_unavailable"}
+    return result
 
 
 def _stage_search_handoff(home, query, candidate, lease_path, epoch):
@@ -492,7 +526,7 @@ class LocalBrowserProvider(WebSearchProvider):
         if continuation_token is not None and (len(urls) != 1 or
                 not isinstance(continuation_token, str) or
                 not re.fullmatch(r"[A-Za-z0-9_-]{32,64}", continuation_token) or
-                _get_reddit_continuation(continuation_token, urls[0]) is None):
+                urlparse(urls[0]).hostname not in {"reddit.com", "www.reddit.com"}):
             return [{"url": url, "title": "", "content": "", "backend_used": self.name,
                      "error": "Reddit continuation token is expired or does not match this exact URL",
                      "error_code": "invalid_continuation"} for url in urls]
@@ -512,13 +546,25 @@ class LocalBrowserProvider(WebSearchProvider):
                                "error": "Signed-in Ozon extraction requires resilient-extract",
                                "error_code": "auth_unverified"})
                 continue
-            data = (_worker("extract", url, resume_state, None, max_cursor) if resume_state is not None or max_cursor is not None else
-                    _worker("extract", url, _get_reddit_continuation(continuation_token, url), content_offset)
-                    if continuation_token and content_offset is not None else
-                    _worker("extract", url, _get_reddit_continuation(continuation_token, url))
-                    if continuation_token else
-                    _worker("extract", url, None, content_offset) if content_offset is not None else
-                    _worker("extract", url))
+            binding = None
+            if urlparse(url).hostname in {"reddit.com", "www.reddit.com"}:
+                # Resolve once before looking up private state. Never re-key it to
+                # a browser that appeared during the queue wait or extraction.
+                try:
+                    binding = _reddit_binding()
+                    resume = (_get_reddit_continuation(continuation_token, url, binding)
+                              if continuation_token else resume_state)
+                    if continuation_token and resume is None:
+                        raise ValueError("Invalid continuation")
+                    data = _worker("extract", url, resume, content_offset, max_cursor, binding)
+                except (ImportError, OSError, ValueError):
+                    result.append({"url": url, "title": "", "content": "", "backend_used": self.name,
+                                   "error": "Reddit continuation or browser binding unavailable",
+                                   "error_code": "invalid_continuation"})
+                    continue
+            else:
+                data = (_worker("extract", url, None, content_offset) if content_offset is not None else
+                        _worker("extract", url))
             cursor_state = data.pop("reddit_continuation", None)
             next_continuation_token = None
             site = _attestation_site(url)
@@ -658,9 +704,14 @@ class LocalBrowserProvider(WebSearchProvider):
                                   data.get("error_reason") in _SHELL_ERROR_REASONS else {}),
                                **({"human_action": human_action} if human_action in {"captcha", "login_required", "verification_required"} else {})})
             else:
-                if continuation_token:
+                if binding is not None and not _reddit_binding_matches(binding):
+                    result.append({"url": url, "title": "", "content": "", "backend_used": self.name,
+                                   "error": "Reddit browser changed during extraction",
+                                   "error_code": "invalid_continuation"})
+                    continue
+                if continuation_token and binding is not None:
                     with _REDDIT_CONTINUATION_LOCK:
-                        _REDDIT_CONTINUATIONS.pop(continuation_token, None)
+                        _REDDIT_CONTINUATIONS.pop((*binding, continuation_token), None)
                 if (isinstance(cursor_state, dict) and data.get("partial") is True and
                         urlparse(url).hostname in {"reddit.com", "www.reddit.com"} and
                         "/comments/" in urlparse(url).path.lower() and
@@ -671,7 +722,7 @@ class LocalBrowserProvider(WebSearchProvider):
                     failures = data.get("reddit_partial_failures")
                     refused = isinstance(failures, dict) and failures.get("denialStatus") in (401, 403, 429)
                     if not refused or kwargs.get("archive_full"):
-                        next_continuation_token = _remember_reddit_continuation(url, cursor_state)
+                        next_continuation_token = _remember_reddit_continuation(url, cursor_state, binding)
                 reddit_url = urlparse(url).hostname in {"reddit.com", "www.reddit.com"}
                 max_chars = (1000000 if reddit_url else 40000 if
                              (_protected_site(url) or _public_cloud_docs(url) or _x_post_identity(url)) else 500000)

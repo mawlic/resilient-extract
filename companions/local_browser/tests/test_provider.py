@@ -22,7 +22,10 @@ Provider = module.LocalBrowserProvider
 def isolate_worker_env(monkeypatch):
     # Keep the actual Hermes package importable while worker tests use an
     # isolated environment with no inherited browser configuration.
-    monkeypatch.setattr(module, '_worker_env', lambda path: {'HERMES_WEB_TAB_LEASE': str(path)})
+    from hermes_constants import get_hermes_home
+    monkeypatch.setattr(module, '_worker_env', lambda path: {
+        'HERMES_WEB_TAB_LEASE': str(path), 'HERMES_HOME': str(get_hermes_home()),
+        'HERMES_LOCAL_BROWSER_CDP_PORT': module._tab_lease.cdp_port()})
 
 
 def test_reddit_partial_segment_preserves_exact_body_and_offsets_for_core(monkeypatch):
@@ -51,7 +54,7 @@ def test_reddit_cursor_continuation_token_stays_private_and_resumes_exact_url(mo
     seen = []
     state = {'route': '/svc/shreddit/more-comments/r/singularity/t3_1xhtwjm',
              'queue': [{'src': '/svc/shreddit/more-comments/r/singularity/t3_1xhtwjm', 'cursor': 'secret-cursor'}]}
-    def worker(action, target, resume=None):
+    def worker(action, target, resume=None, content_offset=None, max_requests=None, binding=None):
         seen.append((action, target, resume))
         base = {'url': url, 'title': 'Thread', 'final_url': url,
                 'content': 'Thread\nComments Section\nu/reader\nReadable body',
@@ -93,7 +96,7 @@ def test_reddit_is_protected_and_signed_in_provenance_is_reported(monkeypatch):
 def test_reddit_text_offset_reaches_worker_without_false_partial(monkeypatch):
     url='https://www.reddit.com/r/singularity/comments/1xhtwjm/thread/'
     calls=[]
-    def worker(action,target,resume=None,content_offset=None):
+    def worker(action,target,resume=None,content_offset=None,max_requests=None,binding=None):
         calls.append(content_offset)
         return {'url':url,'final_url':url,'title':'Thread','authenticated':True,
                 'content':'u/reader\nFINAL_SUFFIX','content_offset':content_offset,
