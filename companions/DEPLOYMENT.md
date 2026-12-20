@@ -21,3 +21,8 @@ After separate approval, keep exactly one profile-local janitor schedule where a
 ## Acceptance
 
 Apply to a disposable profile first. Exercise public search and extraction, the chosen loopback browser, and an expired disposable leased target alongside an unowned target; verify that only the leased target disappears. Run the Python and Node sibling suites from the installed layout. After separate activation run live canaries for the intended profile and route; do not activate an inactive gateway just to test offline source. Keep Firecrawl/package rollback and per-profile settings separate.
+
+
+### Private Matrix notices without a screen link
+
+Install the matching `mawlic/cron-runtime` `job-templates/rpi5-browser/web_profile_notices.py` first. Only the operator may opt a profile in via its private `state/web-private-notices.enabled` route pin, after checking encrypted room membership. Never copy a pin. No simultaneous legacy dispatcher or Bot Screen handoff. The profile-local queue gets a typed sign-in, verification or visible interactive CAPTCHA (search: only with no usable result). The worker still closes its own tab; no search query or browser session is transferred and there is no automatic human takeover or retry. Remove the pin to stop admission; preserve unresolved issues for reconciliation.

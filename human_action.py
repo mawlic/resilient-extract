@@ -38,6 +38,16 @@ def safe_action_url(value: str) -> tuple[str, str] | None:
         return None
 
 
+def private_notices(home: Path) -> bool:
+    """Explicit, profile-local opt-in for notifications without screen sharing."""
+    flag = home / "state/web-private-notices.enabled"
+    try:
+        return (not flag.parent.is_symlink() and not flag.is_symlink()
+                and flag.is_file() and not (flag.stat().st_mode & 0o077))
+    except OSError:
+        return False
+
+
 class HumanActionOutbox:
     """One active issue per hostname/kind; atomic enqueue across processes."""
     def __init__(self, path: Path, kanban_path: Path) -> None:
