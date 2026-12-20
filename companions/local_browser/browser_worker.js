@@ -5,6 +5,10 @@ const fs = require('node:fs');
 const net = require('node:net');
 const dns = require('node:dns').promises;
 const crypto = require('node:crypto');
+// Collector-only passive count. Public extraction behavior is unchanged.
+const requestMeter = process.env.HERMES_REDDIT_METER_FILE
+  ? require(require('node:path').join(require('node:os').homedir(), '.hermes', 'scripts', 'reddit_request_meter.js')).makeMeter()
+  : { observePage() {}, apiAttempt() {} };
 
 async function recordOwnedPage(page) {
   const lease = process.env.HERMES_WEB_TAB_LEASE;
@@ -17,9 +21,30 @@ async function recordOwnedPage(page) {
     // Parent created this private file before spawning us. Record the tab BEFORE
     // navigation; even a killed worker leaves an exact ID for the janitor.
     fs.appendFileSync(lease, id + '\n', { encoding: 'ascii' });
+    return id;
   } finally {
     await cdp.detach();
   }
+}
+
+function watchOwnedPopups(root, record = recordOwnedPage) {
+  const listeners = new Map(), children = new Set(), writes = [];
+  const watch = page => {
+    const onPopup = child => {
+      if (children.has(child)) return;
+      children.add(child);
+      watch(child); // Register immediately, even while the parent's CDP write is pending.
+      writes.push(Promise.resolve().then(() => record(child)).catch(() => {}));
+    };
+    listeners.set(page, onPopup);
+    page.on?.('popup', onPopup);
+  };
+  watch(root);
+  return async () => {
+    for (const [page, listener] of listeners) page.off?.('popup', listener);
+    await Promise.all(writes);
+    for (const child of [...children].reverse()) await child.close().catch(() => {});
+  };
 }
 
 function privateHost(host) {
@@ -75,11 +100,37 @@ async function guardNavigation(page) {
   });
 }
 
-async function searchEngine(context, engine, query) {
-  let page;
+function searchHandoffOrigin(engine, value) {
+  try {
+    const u = new URL(value);
+    if (u.protocol !== 'https:' || u.port || u.username || u.password) return false;
+    if (engine === 'google') return ['google.com', 'www.google.com'].includes(u.hostname) &&
+      /^\/(?:search|sorry)(?:\/|$)/.test(u.pathname);
+    return engine === 'yandex' && ['yandex.kz','yandex.ru','yandex.com','ya.ru',
+      'www.yandex.kz','www.yandex.ru','www.yandex.com','www.ya.ru'].includes(u.hostname) &&
+      /^\/(?:search|showcaptcha|captcha)(?:\/|$)/.test(u.pathname);
+  } catch { return false; }
+}
+
+async function searchCaptcha(page, engine, title, body) {
+  if (!searchHandoffOrigin(engine, page.url())) return false;
+  const u = new URL(page.url());
+  const path = /^\/(?:sorry|showcaptcha|captcha)(?:\/|$)/.test(u.pathname);
+  if (!path && !/captcha|verify (?:that )?you are human|unusual traffic|подтвердите, что запросы отправляли вы|я не робот/i
+      .test(`${title} ${body.slice(0, 1000)}`)) return false;
+  const frames = 'iframe[src*="/recaptcha/api2/anchor"],iframe[src*="/recaptcha/enterprise/anchor"],iframe[src*="hcaptcha.com"],iframe[src*="smartcaptcha"]';
+  if (await visibleControl(page, frames)) return true;
+  return path && await visibleControl(page,
+    'form[action*="captcha"] input[name="rep"],form[action*="captcha"] input[type="text"],.CheckboxCaptcha-Button,.AdvancedCaptcha-Input');
+}
+
+async function searchEngine(context, engine, query, hold = false) {
+  let page, closePopups;
+  let retained = false;
   try {
     page = await context.newPage();
-    await recordOwnedPage(page);
+    const target = await recordOwnedPage(page);
+    closePopups = watchOwnedPopups(page);
     await guardNavigation(page);
     const url = engine === 'yandex'
       ? 'https://yandex.kz/search/?text=' + encodeURIComponent(query)
@@ -101,13 +152,16 @@ async function searchEngine(context, engine, query) {
       if (action === 'login_required' || action === 'verification_required')
         return { results: [], status: action };
     }
-    const challengePage = challenge(title, body) || /google\.com\/sorry|captcha/i.test(page.url());
+    const challengePage = challenge(title, body) || /google\.com\/sorry|captcha/i.test(page.url()) ||
+      /unusual traffic|я не робот/i.test(`${title} ${body.slice(0, 1000)}`);
     if (challengePage && !await publicUrl(page.url())) return { results: [], status: 'error' };
     if (challengePage) {
-      let action = null;
-      try { action = await pageHumanAction(page, page.url(), title, body); } catch {}
-      if (status >= 400 && action !== 'captcha') return { results: [], status: 'error' };
-      return { results: [], status: 'challenge', ...(action === 'captcha' ? { human_action: 'captcha' } : {}) };
+      let actionable = false;
+      try { actionable = await searchCaptcha(page, engine, title, body); } catch {}
+      if (status >= 400 && !actionable) return { results: [], status: 'error' };
+      retained = Boolean(actionable && hold && target);
+      return { results: [], status: 'challenge', ...(actionable ? { human_action: 'captcha' } : {}),
+        ...(retained ? { handoff_target: target } : {}) };
     }
     if (status >= 400) return { results: [], status: 'error' };
     const rows = engine === 'yandex'
@@ -153,7 +207,9 @@ async function searchEngine(context, engine, query) {
     process.stderr.write(`${engine} search: ${code}\n`);
     return { results: [], status: code === 'cdp_unavailable' ? code : 'error' };
   } finally {
-    if (page) await page.close().catch(() => {});
+    // The Python parent closes all recorded siblings; only its durable queue can exempt one ID.
+    await closePopups?.();
+    if (page && !retained) await page.close().catch(() => {});
   }
 }
 
@@ -163,23 +219,23 @@ function broaderQuery(query) {
   return varied === query ? null : varied;
 }
 
-async function search(context, query) {
-  const selected = process.env?.HERMES_BROWSER_SEARCH_ENGINES;
+async function search(context, query, {hold = false, retryEngine = null} = {}) {
+  const selected = retryEngine || process.env?.HERMES_BROWSER_SEARCH_ENGINES;
   const engines = selected ? [...new Set(selected.split(',').map(x => x.trim()))] : ['yandex', 'google'];
   if (!engines.length || engines.some(e => !['google','yandex'].includes(e)))
     return {error:'Invalid browser search engines configuration', results:[], engine_status:{}};
-  const first = await Promise.all(engines.map(engine => searchEngine(context, engine, query)));
+  const first = await Promise.all(engines.map(engine => searchEngine(context, engine, query, hold && !retryEngine)));
   const engine_status = Object.fromEntries(engines.map((engine, i) => [engine, first[i].status]));
   const engine_human_action = Object.fromEntries(engines.flatMap((engine, i) =>
     first[i].human_action === 'captcha' ? [[engine, 'captcha']] : []));
   let results = first.flatMap(x => x.results);
   let searchedQuery;
   let second = [];
-  const varied = !results.length && first.some(x => x.status === 'no-match') && broaderQuery(query);
+  const varied = !retryEngine && !results.length && first.some(x => x.status === 'no-match') && broaderQuery(query);
   if (varied) {
     // One recovery round at most, and never re-query a challenged engine.
     const eligible = engines.filter((_, i) => first[i].status === 'no-match');
-    second = await Promise.all(eligible.map(engine => searchEngine(context, engine, varied)));
+    second = await Promise.all(eligible.map(engine => searchEngine(context, engine, varied, false)));
     eligible.forEach((engine, i) => {
       engine_status[engine] = second[i].status;
       if (second[i].human_action === 'captcha') engine_human_action[engine] = 'captcha';
@@ -190,9 +246,37 @@ async function search(context, query) {
   if (!results.length && engines.every(engine => engine_status[engine] === 'cdp_unavailable'))
     return { error: 'Local browser search failed: cdp_unavailable', error_code: 'cdp_unavailable',
       results: [], engine_status };
+  const priority = /[\u0400-\u04ff]/.test(query) ? ['yandex','google'] : ['google','yandex'];
+  const engine = hold && !retryEngine && !results.length && priority.find(e => first[engines.indexOf(e)]?.handoff_target);
   return { results, engine_status, ...(Object.keys(engine_human_action).length ? { engine_human_action } : {}),
+    ...(engine ? {handoff:{engine, target:first[engines.indexOf(engine)].handoff_target}} : {}),
     ...(searchedQuery ? { searched_query: searchedQuery } : {}),
     ...(!results.length && [...first, ...second].some(x => x.status === 'challenge') ? { challenge: true } : {}) };
+}
+
+async function inspectSearchTab(context, {engine, target, focus}) {
+  if (!['google','yandex'].includes(engine) || !/^[0-9a-f]{32}$/i.test(target || ''))
+    return {observation:'other'};
+  const cdp = await context.browser().newBrowserCDPSession();
+  try {
+    const {targetInfos} = await cdp.send('Target.getTargets');
+    const match = targetInfos.find(row => row.targetId === target && row.type === 'page');
+    if (!match) return {observation:'missing'};
+    if (!searchHandoffOrigin(engine, match.url)) return {observation:'other'};
+    for (const page of context.pages().filter(p => p.url() === match.url)) {
+      const session = await context.newCDPSession(page);
+      let matches;
+      try { matches = (await session.send('Target.getTargetInfo')).targetInfo.targetId === target; }
+      finally { await session.detach(); }
+      if (!matches) continue;
+      if (!searchHandoffOrigin(engine, page.url())) return {observation:'other'};
+      const captcha = await searchCaptcha(page, engine, await page.title(),
+        await page.locator('body').innerText({timeout:3000}));
+      if (focus && captcha) await page.bringToFront();
+      return {observation:captcha ? 'captcha' : 'same_engine'};
+    }
+    return {observation:'unknown'};
+  } finally { await cdp.detach(); }
 }
 
 function isRedditThread(value) {
@@ -200,6 +284,16 @@ function isRedditThread(value) {
     const u = new URL(value);
     return /^(www\.)?reddit\.com$/i.test(u.hostname) && /^\/r\/[^/]+\/comments\/[^/]+/i.test(u.pathname);
   } catch { return false; }
+}
+
+function sameRedditThread(expectedUrl, currentUrl) {
+  const identity = value => {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || !isRedditThread(value)) return null;
+    return /^\/r\/([a-z0-9_]+)\/comments\/([a-z0-9]+)(?:\/|$)/i.exec(url.pathname)?.slice(1, 3).join('/').toLowerCase();
+  };
+  try { const expected = identity(expectedUrl); return Boolean(expected && expected === identity(currentUrl)); }
+  catch { return false; }
 }
 
 function xPostIdentity(value) {
@@ -212,53 +306,106 @@ function xPostIdentity(value) {
 }
 
 // Scope to the top-level discussion list; a nested quote or sidebar is not a reply.
-function scanXDiscussionFrame(expectedId) {
+function scanXDiscussionFrame({expectedId, rootSeen = false} = {}) {
+  // Signed-in X (2026-12-14) folds replies behind "Show probable spam", "Show more replies" and
+  // "Show N replies"; the logged-out variant has none and gates on a login link instead. This
+  // function is serialised into the page, so the wording check lives inside it.
+  const loader = text => { const value = String(text || '').replace(/\s+/g, ' ').trim();
+    if (/^show probable spam$/i.test(value)) return 'spam';
+    return /^(?:show|load|view|see)\s+(?:more\s+)?(?:\d[\d,]*\s+)?repl(?:y|ies)$/i.test(value) ? 'replies' : null; };
   const main = document.querySelector('main');
-  const list = main?.querySelector('ul');
   const cards = [], hidden_ids = [];
-  let invalid_cards = 0, unrelated_cards = 0;
-  for (const li of list?.children || []) {
-    if (li.tagName !== 'LI') continue;
-    const article = [...li.querySelectorAll('article')].find(a => a.closest('li') === li);
-    if (!article) continue;
-    const links = [...article.querySelectorAll('a[href]')].filter(a => a.closest('article') === article);
+  let invalid_cards = 0, unrelated_cards = 0, media_only_cards = 0, trailer = false;
+  const cells = [...main.querySelectorAll('[data-testid="cellInnerDiv"]')];
+  const lists = [...main.querySelectorAll('ul')].filter(list => [...list.children].some(li => li.tagName === 'LI' && li.querySelector('article')));
+  const rows = lists.length ? lists.flatMap(list => [...list.children]) : cells;
+  const signedIn = Boolean(document.querySelector('[data-testid="AppTabBar_Profile_Link"], [data-testid="SideNav_AccountSwitcher_Button"]')) &&
+    !document.querySelector('[data-testid="loginButton"], [data-testid="signupButton"]');
+  for (const row of rows) {
+    if (lists.length && row.tagName !== 'LI') continue;
+    const article = [...row.querySelectorAll('article')].find(a => (lists.length ? a.closest('li') : a.closest('[data-testid="cellInnerDiv"]')) === row);
+    const rowText = (row.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!article) {
+      // The conversation ends where X starts recommending unrelated posts.
+      if (rowText && /^(?:discover more|similar posts|more posts|you might like|related posts|trending now)/i.test(rowText)) { trailer = true; break; }
+      continue;
+    }
+    const own = el => el.closest('article') === article;
+    const links = [...article.querySelectorAll('a[href]')].filter(own);
     const ids = links.map(a => /^\/([^/]+)\/status\/(\d+)\/?$/.exec(a.getAttribute('href') || '')).filter(Boolean);
-    const match = cards.length === 0 ? ids.find(m => m[2] === expectedId) : ids[0];
+    const match = rootSeen || cards.length ? ids[0] : ids.find(m => m[2] === expectedId);
     if (!match) { unrelated_cards++; continue; }
-    const body = [...article.querySelectorAll('div[dir="auto"].whitespace-pre-wrap')]
-      .find(el => el.closest('article') === article)?.innerText?.trim() || '';
+    const texts = [...article.querySelectorAll('[data-testid="tweetText"]')].filter(own);
+    let body = texts.map(el => el.textContent.trim()).filter(Boolean).join('\n');
+    // X renders some emoji as images inside the tweet text: the image alt text is the reply's text.
+    if (!body) body = texts.flatMap(el => [...el.querySelectorAll('img[alt]')]).map(img => img.getAttribute('alt') || '').join('').trim();
+    if (!body) body = [...article.querySelectorAll('div[dir="auto"].whitespace-pre-wrap')].find(own)?.textContent?.trim() || '';
+    const media = [...article.querySelectorAll('[data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="card.wrapper"], [data-testid="poll"], [data-testid="quoteTweet"]')].some(own);
+    if (!body && media) { body = '[media-only post: no text]'; media_only_cards++; }
     const card = {id: match[2], author: match[1], body};
     if (!article.getClientRects().length) hidden_ids.push(card.id);
     else { cards.push(card); if (!body) invalid_cards++; }
   }
-  const text = main?.innerText || '';
-  const gate = [...(main?.querySelectorAll('a[href]') || [])].find(a =>
-    /continue to x/i.test(a.innerText || '') &&
-    /^\/i\/jf\/onboarding\/web\?/.test(a.getAttribute('href') || '') &&
-    (a.getAttribute('href') || '').includes(expectedId));
+  const text = main?.textContent || '';
+  const gate = [...(main?.querySelectorAll('a[href^="/i/jf/onboarding/web?"]') || [])].find(a =>
+    (a.getAttribute('href') || '').includes(expectedId) && /continue to x/i.test(a.textContent || ''));
   const counter = main?.querySelector('[role="group"][aria-label*="repl" i]')?.getAttribute('aria-label') || '';
-  return {cards, hidden_ids, invalid_cards, unrelated_cards,
+  const inNav = el => Boolean(el.closest('nav, header, aside, [role="navigation"], [role="banner"]'));
+  const loaders = [...(main?.querySelectorAll('button, [role="button"]') || [])].filter(el =>
+    !inNav(el) && el.getAttribute('data-testid') !== 'reply' && el.getClientRects().length && loader(el.textContent));
+  return {cards, hidden_ids, invalid_cards, unrelated_cards, media_only_cards, signed_in: signedIn, trailer,
     gated: /see all the replies/i.test(text) && Boolean(gate),
     gate_url: gate?.getAttribute('href') || null,
     displayed_replies: Number(/^\s*(\d+)\s+repl/i.exec(counter)?.[1]) || null,
-    actionable: [...(main?.querySelectorAll('button') || [])].filter(el =>
-      /^(?:show|load|view|see)\s+(?:more\s+)?replies$/i.test((el.innerText || '').trim()) &&
-      el.getClientRects().length).length,
+    actionable: loaders.length,
     pending: /\bloading (?:replies|posts)\b/i.test(text) ? 1 : 0,
     at_bottom: window.scrollY + window.innerHeight >= document.body.scrollHeight - 5};
 }
 
-async function collectXDiscussion(page, requested) {
+async function clickXLoader({expectedId, rootSeen = false} = {}) {
+  // Signed-in X (2026-12-14) folds replies behind "Show probable spam", "Show more replies" and
+  // "Show N replies"; the logged-out variant has none and gates on a login link instead. This
+  // function is serialised into the page, so the wording check lives inside it.
+  const loader = text => { const value = String(text || '').replace(/\s+/g, ' ').trim();
+    if (/^show probable spam$/i.test(value)) return 'spam';
+    return /^(?:show|load|view|see)\s+(?:more\s+)?(?:\d[\d,]*\s+)?repl(?:y|ies)$/i.test(value) ? 'replies' : null; };
+  // Press one visible reply-revealing control of this thread and report what it was. Only the two
+  // loader wordings above are ever pressed; nothing else on the page is touched.
+  // The caller has already seen a loader in the latest scan; press the first visible one.
+  const main = document.querySelector('main');
+  const inNav = el => Boolean(el.closest('nav, header, aside, [role="navigation"], [role="banner"]'));
+  const control = [...main.querySelectorAll('button, [role="button"]')].find(el =>
+    !inNav(el) && el.getAttribute('data-testid') !== 'reply' && el.getClientRects().length && loader(el.textContent));
+  if (!control) return null;
+  const kind = loader(control.textContent);
+  try { control.click(); } catch { return null; }
+  return kind;
+}
+
+async function collectXDiscussion(page, requested, {maxMillis = 45000} = {}) {
   const expected = xPostIdentity(requested);
   if (!expected) return {cards: [], certified: false};
-  const seen = new Map(), hidden = new Set();
-  let last = null, stable = 0, invalid = false;
-  for (let pass = 0; pass < 8; pass++) {
+  // X renders its virtualised reply list only in a "visible" tab (2026-12-14): emulate focus for this
+  // owned background tab instead of bringing it to the front, so no other tab, tool or the owner's
+  // screen is disturbed. The emulation lasts as long as this CDP session, i.e. this collection.
+  let visibility = null;
+  try {
+    visibility = await page.context().newCDPSession(page);
+    await visibility.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+  } catch {}
+  try {
+  const seen = new Map(), hidden = new Set(), expanded = {spam: 0, replies: 0};
+  let last = null, stable = 0, invalid = false, passes = 0, rootCounter = null, trailerSeen = false;
+  const deadline = Date.now() + maxMillis;
+  // The list is virtualised: the root leaves the DOM once the reader scrolls. Walk one screen at a
+  // time and keep every ID seen; only a frame that adds nothing twice at the bottom ends the census.
+  for (; passes < 80 && Date.now() < deadline; passes++) {
     const current = xPostIdentity(page.url());
     if (!current || current.id !== expected.id || current.author !== expected.author) {
       invalid = true; break;
     }
-    const frame = await page.evaluate(scanXDiscussionFrame, expected.id);
+    const rootSeen = seen.has(expected.id);
+    const frame = await page.evaluate(scanXDiscussionFrame, {expectedId: expected.id, rootSeen});
     if (!frame || !Array.isArray(frame.cards) || !Array.isArray(frame.hidden_ids)) { invalid = true; break; }
     for (const card of frame.cards) {
       if (!/^\d+$/.test(card.id || '') || !/^[\w-]+$/.test(card.author || '') ||
@@ -266,23 +413,58 @@ async function collectXDiscussion(page, requested) {
       else seen.set(card.id, card);
     }
     for (const id of frame.hidden_ids) hidden.add(id);
-    if (frame.invalid_cards || frame.unrelated_cards || frame.pending || frame.actionable) invalid = true;
-    if (frame.at_bottom && last?.at_bottom && seen.size === last.count) stable++;
-    else stable = 0;
+    // The reply counter belongs to the original post; keep it from a frame where that post is on screen.
+    if (!rootCounter && frame.displayed_replies && frame.cards?.[0]?.id === expected.id) rootCounter = frame.displayed_replies;
+    if (frame.invalid_cards || frame.unrelated_cards) invalid = true;
+    const clicked = frame.pending || !frame.actionable ? null : await page.evaluate(clickXLoader, {expectedId: expected.id, rootSeen});
+    if (clicked) {
+      expanded[clicked]++;
+      await page.waitForTimeout(1500);
+      stable = 0;
+      last = {...frame, count: seen.size};
+      continue;
+    }
+    if (frame.pending) { await page.waitForTimeout(900); stable = 0; last = {...frame, count: seen.size}; continue; }
+    if (frame.at_bottom && !frame.actionable) {
+      if (last?.at_bottom && !last?.actionable && seen.size === last.count) stable++;
+      else stable = 0;
+    } else stable = 0;
     last = {...frame, count: seen.size};
+    if (frame.trailer) { trailerSeen = true; break; }  // X's recommendations mark the end of the thread
     if (stable >= 2) break;
-    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-    await page.waitForTimeout(500);
+    if (!frame.at_bottom) {
+      await page.evaluate(() => window.scrollBy({top: Math.round(window.innerHeight * 0.8), left: 0, behavior: 'instant'}));
+    } else {
+      await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    }
+    await page.waitForTimeout(900);
   }
   const final = xPostIdentity(page.url());
   const cards = [...seen.values()];
-  const certified = !invalid && stable >= 2 && last?.gated === true &&
+  // Logged out, the login gate bounds what a browser can show. Signed in, the thread is complete
+  // when no reply-revealing control is left and the bottom stopped growing.
+  const complete = last?.signed_in === true ? !last?.gated && !last?.actionable : last?.gated === true;
+  const certified = !invalid && (stable >= 2 || trailerSeen) && complete &&
     final?.id === expected.id && final?.author === expected.author &&
     cards[0]?.id === expected.id && cards[0]?.author.toLowerCase() === expected.author &&
     [...hidden].every(id => seen.has(id));
-  return {cards, certified: Boolean(certified), displayed_replies: last?.displayed_replies || null,
-    login_gated_omitted_conversation: Boolean(last?.gated),
-    remaining_controls: last?.actionable || 0, unseen_hidden_cards: [...hidden].filter(id => !seen.has(id)).length};
+  const unverified_reason = certified ? null : invalid ? 'page changed while reading or a reply has no readable text'
+    : cards[0]?.id !== expected.id ? 'original post not found'
+    : last?.actionable ? `${last.actionable} reply-revealing controls remain unexpanded`
+    : last?.pending ? 'replies were still loading'
+    : [...hidden].some(id => !seen.has(id)) ? 'some replies never rendered'
+    : Date.now() >= deadline ? 'reading time budget exhausted' : 'reply list still growing';
+  return {cards, certified: Boolean(certified), signed_in: last?.signed_in === true,
+    displayed_replies: rootCounter || null,
+    login_gated_omitted_conversation: last?.gated === true,
+    remaining_controls: last?.actionable || 0, unseen_hidden_cards: [...hidden].filter(id => !seen.has(id)).length,
+    media_only_cards: cards.filter(card => card.body === '[media-only post: no text]').length,
+    expanded, passes, unverified_reason,
+    diagnostics: {invalid, invalid_cards: last?.invalid_cards || 0, unrelated_cards: last?.unrelated_cards || 0,
+      at_bottom: last?.at_bottom === true, pending: last?.pending || 0, trailer: trailerSeen, stable, hidden_unseen: [...hidden].filter(id => !seen.has(id)).length}};
+  } finally {
+    try { await visibility?.detach(); } catch {}
+  }
 }
 
 async function articleEvidence(page) {
@@ -518,15 +700,19 @@ function scanRedditPartials(source) {
     const id = String(el.getAttribute('thingid') || '').toLowerCase();
     const author = String(el.getAttribute('author') || '').trim();
     const parent_id = String(el.getAttribute('parentid') || '').toLowerCase();
-    const body = [...el.querySelectorAll('[slot="comment"], [data-testid="comment-body"], [data-testid="comment-content"], .md')]
-      .filter(node => node.closest('shreddit-comment[thingid]') === el)
-      .map(node => node.textContent || '').join(' ').trim();
+    const bodyNodes = [...el.querySelectorAll('[slot="comment"], [data-testid="comment-body"], [data-testid="comment-content"], .md')]
+      .filter(node => node.closest('shreddit-comment[thingid]') === el);
+    const body = bodyNodes.map(node => node.textContent || '').join(' ').trim();
+    const renderedEmpty = !body && typeof source !== 'string' && bodyNodes.some(node =>
+      node.matches?.('div.md[slot="comment"]') && !node.closest('[hidden],[aria-hidden="true"],[aria-busy="true"]') &&
+      node.children.length === 1 && node.children[0].matches('div[dir]') &&
+      node.children[0].children.length === 0 && node.getClientRects().length > 0);
     const tombstone = /^\[(deleted|removed)\]$/i.exec(author) || /^\[(deleted|removed)\]$/i.exec(body);
     const media = el.querySelector('img, video, shreddit-media-lightbox, gallery-carousel');
     const state = tombstone ? tombstone[1].toLowerCase() :
       !body && media?.closest('shreddit-comment[thingid]') === el ? 'media' : 'active';
     return {id, parent_id, author: state === 'active' ? author : '',
-      body: state === 'active' ? body : '', state};
+      body: state === 'active' ? body : '', state, ...(renderedEmpty ? {renderedEmpty: true} : {})};
   });
   const partials = [...doc.querySelectorAll('faceplate-partial[src][method="post"]')]
     .filter(el => String(el.getAttribute('src') || '').includes('/svc/shreddit/more-comments/'))
@@ -557,20 +743,42 @@ function clickRedditMore(routePath) {
   return false;
 }
 
+// Leave time to emit the verified prefix and close the tab before Python's 210 s kill.
+const REDDIT_WORK_MS = 180000;
+const REDDIT_RESULT_MS = 195000;
+class RedditDeadline extends Error {}
+async function beforeRedditDeadline(until, run) {
+  if (!Number.isFinite(until)) return run();
+  const left = until - Date.now();
+  if (left <= 0) throw new RedditDeadline();
+  let timer;
+  try {
+    return await Promise.race([new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new RedditDeadline()), left);
+    }), Promise.resolve().then(run)]);
+  } finally { clearTimeout(timer); }
+}
+
 // Exact same-thread UI partials, under the SAME cookie-sharing CDP context.
 // Every incomplete/ambiguous branch prevents certification; no comment-count heuristic.
 async function traverseRedditPartials(page, url, {maxRequests = Infinity, maxMillis = 130000,
-  maxTotalHtml = 64000000, knownBodies = new Map(), resume = null} = {}) {
+  maxTotalHtml = 64000000, knownBodies = new Map(), whitespaceIds = new Set(), resume = null, deadlineAt = Infinity} = {}) {
   const thread = /^\/r\/([a-z0-9_]+)\/comments\/([a-z0-9]+)(?:\/|$)/i.exec(new URL(url).pathname);
   if (!thread) return {complete: false, comments: [], ids: [], requests: 0, remaining: 1, error: true};
   const route = `/svc/shreddit/more-comments/r/${thread[1].toLowerCase()}/t3_${thread[2].toLowerCase()}`;
   const origin = 'https://www.reddit.com';
   const comments = new Map(), queue = [], visited = new Set(), missingCursors = new Set();
+  const verifiedEmptyIds = new Set();
+  const missingBody = row => row.state === 'active' && !row.body && !verifiedEmptyIds.has(row.id) &&
+    !(typeof knownBodies.get(row.id) === 'string' && knownBodies.get(row.id).trim());
   let error = false, requests = 0, captured = null, settled = false, totalHtml = 0;
-  let pagePlaceholderCards = 0, fragmentPlaceholderCards = 0;
+  let pagePlaceholderCards = 0, fragmentPlaceholderCards = 0, offThread = false;
   const failureKinds = {invalidCard: 0, placeholderOverlap: 0, invalidCursor: 0, csrf: 0,
     statusOrType: 0, oversized: 0, exception: 0};
   const started = Date.now();
+  const within = run => beforeRedditDeadline(deadlineAt, run);
+  let deadlineReached = false;
+  let interrupted = false;
   const sameThread = () => {
     try {
       const current = new URL(page.url());
@@ -624,6 +832,7 @@ async function traverseRedditPartials(page, url, {maxRequests = Infinity, maxMil
         error = true; failureKinds.invalidCard++; continue;
       }
       const id = row.id.slice(3), previous = comments.get(id);
+      if (fromPage && row.renderedEmpty && whitespaceIds.has(id)) verifiedEmptyIds.add(id);
       if (!previous || (!previous.body && row.body) || (previous.state === 'active' && row.state !== 'active'))
         comments.set(id, {id, parent_id: row.parent_id, author: row.author, body: row.body, state: row.state});
     }
@@ -648,40 +857,40 @@ async function traverseRedditPartials(page, url, {maxRequests = Infinity, maxMil
   try {
     // The genuine UI click supplies its current CSRF and client-version headers.
     // The top-level loader appears only after scrolling beyond the first batch.
-    ingest(await page.evaluate(scanRedditPartials), true);
+    ingest(await within(() => page.evaluate(scanRedditPartials)), true);
     const button = page.getByRole('button', {name: /^\d+\s+more\s+repl(?:y|ies)$/i});
-    if (await button.count()) {
-      try { await button.first().click({timeout: 5000}); await page.waitForTimeout(500); }
-      catch { error = true; }
+    if (await within(() => button.count())) {
+      try { await within(() => button.first().click({timeout: 5000})); await within(() => page.waitForTimeout(500)); }
+      catch (err) { if (err instanceof RedditDeadline) throw err; error = true; }
     }
     for (let pass = 0; pass < 4; pass++) {
-      await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-      await page.waitForTimeout(500);
+      await within(() => page.evaluate(() => window.scrollTo(0, document.body.scrollHeight)));
+      await within(() => page.waitForTimeout(500));
       if (!sameThread()) {
-        error = true; failureKinds.exception++; break;
+        error = true; failureKinds.exception++; offThread = true; break;
       }
-      ingest(await page.evaluate(scanRedditPartials), true);
+      ingest(await within(() => page.evaluate(scanRedditPartials)), true);
     }
     // A reply control may arrive only after scrolling. Acquire CSRF from the
     // real same-tab UI before POSTing the now-visible cursor; never synthesize it.
-    if (!captured && !error && await button.count()) {
+    if (!captured && !error && await within(() => button.count())) {
       try {
-        await button.first().click({timeout: 5000});
-        await page.waitForTimeout(500);
-        if (!sameThread()) {error = true; failureKinds.exception++;}
-        else ingest(await page.evaluate(scanRedditPartials), true);
-      } catch { error = true; }
+        await within(() => button.first().click({timeout: 5000}));
+        await within(() => page.waitForTimeout(500));
+        if (!sameThread()) {error = true; failureKinds.exception++; offThread = true;}
+        else ingest(await within(() => page.evaluate(scanRedditPartials)), true);
+      } catch (err) { if (err instanceof RedditDeadline) throw err; error = true; }
     }
     if (!captured && !error && (queue.length || missingCursors.size)) {
       for (let pass = 0; pass < 4 && !captured; pass++) {
-        const clicked = await page.evaluate(clickRedditMore, route);
+        const clicked = await within(() => page.evaluate(clickRedditMore, route));
         if (clicked) {
-          await page.waitForTimeout(500);
-          if (!sameThread()) {error = true; failureKinds.exception++;}
-          else ingest(await page.evaluate(scanRedditPartials), true);
+          await within(() => page.waitForTimeout(500));
+          if (!sameThread()) {error = true; failureKinds.exception++; offThread = true;}
+          else ingest(await within(() => page.evaluate(scanRedditPartials)), true);
           break;
         }
-        await page.waitForTimeout(500);
+        await within(() => page.waitForTimeout(500));
       }
     }
     if (!captured || !captured.csrf || error) {
@@ -689,20 +898,19 @@ async function traverseRedditPartials(page, url, {maxRequests = Infinity, maxMil
       // click. After the bottom-scroll census, no cursor means there is no POST
       // requiring CSRF; all observed ID-backed cards still need their own body.
       const rows = [...comments.values()];
-      const missingBodies = rows.filter(row => row.state === 'active' && !row.body &&
-        !(typeof knownBodies.get(row.id) === 'string' && knownBodies.get(row.id).trim())).length;
-      const noControls = !resume && !captured && !error && !queue.length && !missingCursors.size &&
+      const missingBodies = rows.filter(missingBody).length;
+      const noControls = !(resume?.queue?.length) && !captured && !error && !queue.length && !missingCursors.size &&
         !missingBodies && sameThread();
-      if (!captured?.csrf && !noControls) failureKinds.csrf++;
+      if (!captured?.csrf && (queue.length || missingCursors.size)) failureKinds.csrf++;
       return {complete: noControls, comments: rows, ids: [...comments.keys()],
         cardCount: comments.size + pagePlaceholderCards, placeholderCards: pagePlaceholderCards,
         cardCensusCertified: noControls,
-        requests, missingBodies, missingCursors: missingCursors.size,
+        requests, missingBodies, missingCursors: missingCursors.size, verifiedEmptyIds,
         remaining: noControls ? 0 : Math.max(1, queue.length + missingBodies),
         error: !noControls, failureKinds};
     }
-    while (queue.length && requests < maxRequests && Date.now() - started < maxMillis) {
-      if (!sameThread()) {error = true; failureKinds.exception++; break;}
+    while (queue.length && requests < maxRequests && Date.now() - started < maxMillis && Date.now() < deadlineAt) {
+      if (!sameThread()) {error = true; failureKinds.exception++; offThread = true; break;}
       const partial = queue.shift();
       const target = validTarget(partial.src);
       if (!target || !partial.cursor) { error = true; continue; }
@@ -710,26 +918,59 @@ async function traverseRedditPartials(page, url, {maxRequests = Infinity, maxMil
       if (visited.has(key)) continue;
       visited.add(key);
       try {
-        const res = await page.context().request.post(target, {form: {cursor: partial.cursor, csrf_token: captured.csrf},
-          headers: {accept: 'text/vnd.reddit.partial+html, text/html;q=0.9',
-            ...(captured.version ? {'x-reddit-client-version': captured.version} : {})},
-          timeout: 10000, maxRedirects: 0});
-        requests++;
-        if (res.status() !== 200 || !/^text\/vnd\.reddit\.partial\+html\b/i.test(res.headers()['content-type'] || '')) {
-          error = true; failureKinds.statusOrType++; continue;
+        const res = await within(() => {
+          requestMeter.apiAttempt(String(target));
+          requests++;
+          return page.context().request.post(target, {form: {cursor: partial.cursor, csrf_token: captured.csrf},
+            headers: {accept: 'text/vnd.reddit.partial+html, text/html;q=0.9',
+              ...(captured.version ? {'x-reddit-client-version': captured.version} : {})},
+            timeout: 10000, maxRedirects: 0});
+        });
+        const status = res.status();
+        const validType = /^text\/vnd\.reddit\.partial\+html\b/i.test(res.headers()['content-type'] || '');
+        if (status !== 200 || !validType) {
+          error = true; failureKinds.statusOrType++;
+          if (Number.isInteger(status) && status >= 100 && status <= 599)
+            failureKinds.responseStatus = status;
+          failureKinds.contentTypeMismatch = !validType;
+          if ([401, 403, 429].includes(status)) failureKinds.denialStatus = status;
+          // Surface the provider's own backoff hint (seconds) so the owner's collector can wait it out.
+          for (const [header, key] of [['retry-after', 'retryAfter'], ['x-ratelimit-reset', 'rateReset']]) {
+            const seconds = Number(res.headers()[header]);
+            if (Number.isFinite(seconds) && seconds >= 0 && seconds <= 86400) failureKinds[key] = Math.round(seconds);
+          }
+          break;
         }
-        const html = await res.text();
+        const html = await within(() => res.text());
         totalHtml += html.length;
         if (html.length > 12000000) {
           error = true; failureKinds.oversized++; break;
         }
-        ingest(await page.evaluate(scanRedditPartials, html));
+        if (!sameThread()) {error = true; failureKinds.exception++; offThread = true; break;}
+        const fragment = await within(() => page.evaluate(scanRedditPartials, html));
+        if (!sameThread()) {error = true; failureKinds.exception++; offThread = true; break;}
+        ingest(fragment);
         // The just-read fragment is already ingested. Resume any remaining
         // queue in a fresh call instead of labelling byte-budget exhaustion
         // an irreparable incomplete thread.
         if (totalHtml >= maxTotalHtml) break;
-      } catch { error = true; failureKinds.exception++; }
-      if (queue.length) await page.waitForTimeout(80);
+        // A declared low remaining budget is a stop, not a refusal: the rest waits for the next run.
+        const remainingBudget = Number(res.headers()['x-ratelimit-remaining']);
+        if (Number.isFinite(remainingBudget) && remainingBudget < 10) { failureKinds.lowRateBudget = 1; break; }
+      } catch (err) {
+        if (!sameThread()) {error = true; failureKinds.exception++; offThread = true; break;}
+        // A request or its parser did not finish. Do not mark the branch visited
+        // or resend it in this worker; return it with the verified prefix instead.
+        visited.delete(key);
+        queue.unshift(partial);
+        if (err instanceof RedditDeadline) {
+          throw err;
+        }
+        error = true; interrupted = true; failureKinds.exception++;
+        break;
+      }
+      // Pace the page's own cursor requests conservatively; a denial or rate limit breaks above.
+      if (queue.length) await within(() => page.waitForTimeout(300));
     }
     queue.splice(0, queue.length, ...queue.filter(p => !visited.has(validTarget(p.src) + '|' + p.cursor)));
     // A placeholder in both the page and a cursor fragment may be the same
@@ -737,22 +978,34 @@ async function traverseRedditPartials(page, url, {maxRequests = Infinity, maxMil
     // physical card count when these unkeyed placeholders cannot be de-overlapped.
     if (pagePlaceholderCards && fragmentPlaceholderCards) failureKinds.placeholderOverlap++;
     settled = !queue.length && !missingCursors.size && !error && sameThread() &&
-      (requests > 0 || visited.size > 0);
-  } catch { error = true; failureKinds.exception++; }
+      (requests > 0 || visited.size > 0 || Boolean(resume));
+  } catch (err) {
+    error = true;
+    if (err instanceof RedditDeadline) deadlineReached = true;
+    else failureKinds.exception++;
+  }
   finally { page.off?.('request', onRequest); }
+  // Repeated page scans re-add the same loader; one untraversed cursor is one remaining branch.
+  const untraversed = [...new Map(queue.map(p => [validTarget(p.src) + '|' + p.cursor, p]))]
+    .filter(([key]) => !visited.has(key)).map(([, p]) => p);
+  deadlineReached ||= untraversed.length > 0 && Date.now() >= deadlineAt;
   const rows = [...comments.values()];
-  const missingBodies = rows.filter(row => row.state === 'active' && !row.body &&
-    !(typeof knownBodies.get(row.id) === 'string' && knownBodies.get(row.id).trim())).length;
+  const missingBodies = rows.filter(missingBody).length;
   const placeholderCards = pagePlaceholderCards + fragmentPlaceholderCards;
   const cardCensusCertified = !failureKinds.placeholderOverlap;
+  // The untraversed queue also survives a request-level failure (denial, status, type,
+  // size or transport) so the caller can checkpoint it for the next scheduled run; a page
+  // that left the thread invalidates it. ``error`` stays set: nothing is certified here
+  // and this fire makes no further same-thread request.
+  const resumable = untraversed.length > 0 && !offThread && sameThread();
   return {complete: settled && !missingBodies && rows.length > 0, comments: rows,
     ids: [...comments.keys()],
     cardCount: cardCensusCertified ? comments.size + placeholderCards : null,
     placeholderCards: cardCensusCertified ? placeholderCards : null,
     cardCensusCertified, requests, missingCursors: missingCursors.size,
-    remaining: queue.length + missingCursors.size + (error ? 1 : 0) + missingBodies,
-    missingBodies, error, failureKinds,
-    ...(!error && queue.length ? {continuation: {route, queue, visited: [...visited], comments: rows,
+    remaining: untraversed.length + missingCursors.size + (error ? 1 : 0) + missingBodies,
+    missingBodies, error, failureKinds, offThread, deadlineReached, interrupted, verifiedEmptyIds,
+    ...(resumable ? {continuation: {route, queue: untraversed, visited: [...visited], comments: rows,
       missingCursors: [...missingCursors], pagePlaceholderCards, fragmentPlaceholderCards}} : {})};
 }
 
@@ -780,7 +1033,7 @@ function redditTextSegment(content, offset) {
 // The CDP context's APIRequestContext shares the signed-in browser cookie jar.
 // Do not create an anonymous request context or copy cookie values to Node.
 async function authenticatedRedditComments(page, url, {resume = null, maxRequests = Infinity,
-  maxMillis = 130000, contentOffset = 0} = {}) {
+  maxMillis = 130000, contentOffset = 0, deadlineAt = Infinity} = {}) {
   const path = new URL(url).pathname;
   const match = /^\/r\/([a-z0-9_]+)\/comments\/([a-z0-9]+)(?:\/|$)/i.exec(path);
   if (!match) return null;
@@ -788,10 +1041,14 @@ async function authenticatedRedditComments(page, url, {resume = null, maxRequest
   endpoint.searchParams.set('limit', '500');
   let response, data;
   try {
-    response = await page.context().request.get(endpoint.href, {timeout: 16000, maxRedirects: 0});
+    response = await beforeRedditDeadline(deadlineAt, () => {
+      requestMeter.apiAttempt(endpoint.href);
+      return page.context().request.get(endpoint.href, {timeout: 16000, maxRedirects: 0});
+    });
+    if ([401, 403, 429].includes(response.status())) return browserHttpError(response.status());
     if (response.status() !== 200 || !/^application\/json\b/i.test(response.headers()['content-type'] || '')) return null;
-    data = await response.json();
-  } catch { return null; }
+    data = await beforeRedditDeadline(deadlineAt, () => response.json());
+  } catch (err) { if (err instanceof RedditDeadline) throw err; return null; }
   const post = data?.[0]?.data?.children?.[0];
   const roots = data?.[1]?.data?.children;
   if (post?.kind !== 't3' || post.data?.id?.toLowerCase() !== match[2].toLowerCase() || !Array.isArray(roots)) return null;
@@ -866,75 +1123,34 @@ async function authenticatedRedditComments(page, url, {resume = null, maxRequest
     }
   }
   walk(roots);
-  // Reddit allows one /api/morechildren request at a time, up to 100 IDs.
-  // Hard API failure stops traversal; withheld IDs remain unresolved while
-  // independent queued branches can proceed within the same request/time budget.
-  let requests = 0;
-  let apiDenied = false;
-  const attempted = new Set();
-  const unresolvedIds = new Set();
-  const start = Date.now();
-  while (pending.length && requests < 16 && Date.now() - start < 42000) {
-    const ids = pending.splice(0, 100);
-    const unresolved = [...new Set(ids.filter(id => !seen.has(id) && !attempted.has(id)))];
-    if (!unresolved.length) continue;
-    unresolved.forEach(id => attempted.add(id));
-    const moreUrl = new URL('https://www.reddit.com/api/morechildren');
-    moreUrl.searchParams.set('api_type', 'json');
-    moreUrl.searchParams.set('link_id', `t3_${match[2]}`);
-    moreUrl.searchParams.set('children', unresolved.join(','));
-    moreUrl.searchParams.set('limit_children', 'true');
-    let expanded;
-    try {
-      const res = await page.context().request.get(moreUrl.href, {timeout: 12000, maxRedirects: 0});
-      if (res.status() !== 200 || !/^application\/json\b/i.test(res.headers()['content-type'] || '')) {
-        pending.unshift(...unresolved); apiDenied = true; break;
-      }
-      expanded = await res.json();
-    } catch { pending.unshift(...unresolved); apiDenied = true; break; }
-    if (expanded?.json?.errors?.length || !Array.isArray(expanded?.json?.data?.things)) {
-      pending.unshift(...unresolved); apiDenied = true; break;
-    }
-    walk(expanded.json.data.things);
-    requests++;
-    const missing = unresolved.filter(id => !seen.has(id));
-    missing.forEach(id => unresolvedIds.add(id));
-    // A withheld ID is not retried. Other queued branches may still resolve.
-    if (pending.length) await page.waitForTimeout(1100);
-  }
-  // An alternate sort of the same authenticated thread may expose comments
-  // hidden behind the legacy endpoint's denied `more` stubs. Reuse this exact
-  // cookie-sharing context and verify post identity; never count new stubs from
-  // another sort as recovered bodies.
-  if (apiDenied && pending.length) {
-    // Fetch independent signed-in listings concurrently; sequential 16s waits
-    // would consume the one worker's UI-expansion budget on a long thread.
-    const alternatives = await Promise.all(['new', 'old', 'top', 'controversial'].map(async sort => {
-      const alternative = new URL(endpoint.href);
-      alternative.searchParams.set('sort', sort);
-      try {
-        const res = await page.context().request.get(alternative.href,
-          {timeout: 16000, maxRedirects: 0});
-        if (res.status() !== 200 || !/^application\/json\b/i.test(res.headers()['content-type'] || '')) return null;
-        return await res.json();
-      } catch { return null; }
-    }));
-    for (const alternate of alternatives) {
-      const alternatePost = alternate?.[0]?.data?.children?.[0];
-      const alternateRoots = alternate?.[1]?.data?.children;
-      if (alternatePost?.kind !== 't3' ||
-          alternatePost.data?.id?.toLowerCase() !== match[2].toLowerCase() ||
-          !Array.isArray(alternateRoots)) continue;
-      walk(alternateRoots, false);
-    }
-  }
-  // Signed-in UI partial POSTs expose recursive cursors, including the loader
-  // below the first page. They are much faster than hundreds of visible clicks.
+  // A resumed unfinished read (owner's archive checkpoint) continues the page's own cursor
+  // queue; IDs the archive ledger already holds count as delivered for coverage accounting.
+  // A routine refresh passes neither and rereads everything.
+  const validId = id => typeof id === 'string' && /^[a-z0-9]+$/i.test(id);
+  const known = new Set(Array.isArray(resume?.knownIds) ? resume.knownIds.filter(validId) : []);
+  // `more` stubs name replies the initial JSON left out. They are expanded only through the
+  // page's own "more replies" protocol: a genuine click supplies CSRF and the page's cursor
+  // POST returns the same fragments a signed-in user sees. The legacy GET /api/morechildren is
+  // not called: Reddit's network security answers it with 403 for this session (owner's
+  // decision 2026-12-11), and that refused request only used to cut the read short.
   const fast = await traverseRedditPartials(page, url, {knownBodies: new Map(comments
     .filter(row => row.state === 'active' && row.body.trim()).map(row => [row.id, row.body])),
-    resume, maxRequests, maxMillis});
+    // An explicitly whitespace-only JSON body with a rendered empty text slot
+    // is an observed reply, not an omitted body. Missing/empty JSON alone proves nothing.
+    whitespaceIds: new Set(comments.filter(row => row.state === 'active' && row.body && !row.body.trim()).map(row => row.id)),
+    resume, maxRequests, maxMillis, deadlineAt});
+  const continuation = fast.continuation || null;
+  // Archive ledger contract: states are active/deleted/removed and every reply names a
+  // parent. A media-only card is an ID-backed record without readable text; a card with no
+  // parent fullname cannot be keyed and stays outside the ledger (counted, never dropped silently).
+  let parentlessCards = 0;
+  const unledgered = new Set();
   for (const row of fast.comments) {
     const existing = comments.find(comment => comment.id === row.id);
+    const state = row.state === 'media' ? 'active' : row.state;
+    if (!existing && !/^t[13]_[a-z0-9]+$/i.test(row.parent_id || '')) {
+      parentlessCards++; unledgered.add(row.id); continue;
+    }
     if (existing) {
       if (existing.state === 'active' && !existing.body && row.body) {
         existing.body = row.body;
@@ -949,19 +1165,25 @@ async function authenticatedRedditComments(page, url, {resume = null, maxRequest
     }
     seen.add(row.id);
     nodes++;
-    comments.push({...row, created_at: null, edited_at: null});
-    if (row.state === 'active' && /^[\w-]{2,30}$/.test(row.author) && row.body) {
+    comments.push({...row, state, created_at: null, edited_at: null});
+    if (state === 'active' && /^[\w-]{2,30}$/.test(row.author) && row.body) {
       lines.push(`u/${row.author}\n${row.body}`);
       replyCount++;
     }
   }
+  if (parentlessCards) fast.failureKinds.parentlessCards = parentlessCards;
   const fastMissing = fast.ids.filter(id => {
+    if (unledgered.has(id)) return false;
     const row = comments.find(comment => comment.id === id);
-    return !row || (row.state === 'active' && !row.body.trim());
+    return !row || (row.state === 'active' && !row.body.trim() && !fast.verifiedEmptyIds?.has(id));
   });
+  // Stub replies the page's own protocol did not deliver (for example behind "continue this
+  // thread") stay unresolved: a structural gap, not unfinished work and not a refusal.
+  const undelivered = [...new Set(pending)].filter(id => !seen.has(id) && !known.has(id));
+  const failureKinds = {...fast.failureKinds, ...(undelivered.length ? {undeliveredStubs: undelivered.length} : {})};
   // No fixed target based on Reddit's displayed count: deleted/removed records
   // and UI media cards are distinct from readable textual replies.
-  if (fast.complete && !fastMissing.length &&
+  if (fast.complete && !fastMissing.length && !undelivered.length &&
       (replyCount || comments.some(row => row.state !== 'active') ||
        (!fast.ids.length && nodes === 0 && fast.cardCount === 0))) {
     const content = lines.join('\n\n');
@@ -978,19 +1200,20 @@ async function authenticatedRedditComments(page, url, {resume = null, maxRequest
       reddit_ui_card_census_certified: fast.cardCensusCertified, reddit_ui_missing_bodies: 0,
       reddit_ui_remaining_controls: 0, reddit_ui_pending_loaders: 0,
       reddit_ui_certified: true, reddit_json_unresolved: opaque,
-      remaining_more_replies: 0, expanded_replies_controls: requests,
+      remaining_more_replies: 0, expanded_replies_controls: fast.requests,
       reddit_ui_expanded: 1, reddit_partial_requests: fast.requests,
       reddit_source: 'authenticated-json', reddit_post: redditPost, reddit_comments: comments,
+      ...(resume ? {reddit_resumed: true} : {}),
       coverage: 'full', partial: false};
   }
   // A failed/unfinished cursor chain returns the already recovered JSON and UI
   // bodies promptly. Never spend the remaining worker deadline on a second,
   // click-by-click expansion or certify a known failed partial request.
-  if (post.data.num_comments !== 0) {
+  if (post.data.num_comments !== 0 || fast.deadlineReached || fast.interrupted) {
     const content = lines.join('\n\n');
     const segment = redditTextSegment(content, contentOffset);
     if (!segment) return {error: 'Reddit text offset exceeds authenticated body length'};
-    const unresolved = new Set([...pending, ...unresolvedIds].filter(id => !seen.has(id))).size + opaque;
+    const unresolved = undelivered.length + opaque;
     return {url, final_url: url, title: post.data.title || '', authenticated: true,
       ...segment,
       reddit_reply_count: replyCount,
@@ -1004,12 +1227,15 @@ async function authenticatedRedditComments(page, url, {resume = null, maxRequest
       reddit_ui_remaining_controls: fast.remaining, reddit_ui_pending_loaders: 0,
       reddit_ui_certified: false, reddit_json_unresolved: unresolved,
       remaining_more_replies: Math.max(1, fast.remaining + unresolved),
-      expanded_replies_controls: requests, reddit_ui_expanded: fast.requests ? 1 : 0,
+      expanded_replies_controls: fast.requests, reddit_ui_expanded: fast.requests ? 1 : 0,
       reddit_partial_requests: fast.requests, reddit_source: 'authenticated-json',
-      reddit_partial_failures: fast.failureKinds,
+      reddit_partial_failures: failureKinds,
       reddit_partial_missing_cursors: fast.missingCursors,
       reddit_post: redditPost, reddit_comments: comments,
-      ...(fast.continuation ? {reddit_continuation: fast.continuation} : {}),
+      ...(resume ? {reddit_resumed: true} : {}),
+      ...(fast.deadlineReached ? {reddit_deadline_exhausted: true} : {}),
+      ...(fast.interrupted ? {reddit_cursor_interrupted: true} : {}),
+      ...(continuation ? {reddit_continuation: continuation} : {}),
       coverage: 'partial', partial: true};
   }
   // The existing zero-comment corroboration path remains available.
@@ -1036,15 +1262,14 @@ async function authenticatedRedditComments(page, url, {resume = null, maxRequest
   page.on?.('request', onUiRequest);
   page.on?.('requestfinished', onUiDone);
   page.on?.('requestfailed', onUiDone);
-  const explicitMissing = [...pending, ...unresolvedIds].some(id => !seen.has(id));
+  const explicitMissing = undelivered.length > 0;
   const deepGap = explicitMissing || (opaque > 0 && Number.isSafeInteger(post.data.num_comments) &&
     post.data.num_comments - nodes >= 20);
   const hasTopControls = Boolean(await topControls.count());
   const uiBudget = deepGap || hasTopControls ? 160 : opaque ? 16 : 80;
   const uiMillis = deepGap || hasTopControls ? 135000 : opaque ? 25000 : 90000;
   const uiStart = Date.now();
-  if (pending.some(id => !seen.has(id)) || [...unresolvedIds].some(id => !seen.has(id)) || opaque ||
-      await uiControls.count() || hasTopControls) {
+  if (undelivered.length || opaque || await uiControls.count() || hasTopControls) {
     const expanded = await expandRedditReplies(page, rendered.href,
       { maxClicks: uiBudget, maxMillis: uiMillis,
         maxBody: 1000000, skipStalled: true,
@@ -1133,7 +1358,7 @@ async function authenticatedRedditComments(page, url, {resume = null, maxRequest
   if (!replyCount && nodes===0 && post.data.num_comments !== 0) return null;
   const content = lines.join('\n\n');
   const commentCount = Number.isSafeInteger(post.data.num_comments) ? post.data.num_comments : null;
-  const jsonRemaining = new Set([...pending, ...unresolvedIds].filter(id => !seen.has(id))).size + opaque;
+  const jsonRemaining = new Set([...pending].filter(id => !seen.has(id) && !known.has(id))).size + opaque;
   const remaining = uiCertified ? 0 : jsonRemaining + uiRemaining + uiPending + missingUiIds.length + missingUiBodies.length;
   const partial = !uiCertified || content.length > 1000000;
   return {url, final_url: url, title: post.data.title || '', authenticated: true,
@@ -1143,7 +1368,7 @@ async function authenticatedRedditComments(page, url, {resume = null, maxRequest
     reddit_ui_comment_nodes: uiIds.size, reddit_ui_missing_bodies: missingUiBodies.length,
     reddit_ui_remaining_controls: uiRemaining, reddit_ui_pending_loaders: uiPending,
     reddit_ui_certified: uiCertified, reddit_json_unresolved: jsonRemaining,
-    remaining_more_replies: remaining, expanded_replies_controls: requests,
+    remaining_more_replies: remaining, expanded_replies_controls: fast.requests,
     reddit_ui_expanded: uiClicks, reddit_source: 'authenticated-json',
     reddit_post: redditPost, reddit_comments: comments,
     coverage: partial ? 'partial' : 'full', partial};
@@ -1233,7 +1458,7 @@ function browserHttpError(status) {
       status === 429 ? 'rate_limited' : 'http_error'};
 }
 
-async function extract(page, url, resume = null, contentOffset = 0) {
+async function extract(page, url, resume = null, contentOffset = 0, maxRequests = Infinity, deadlineAt = Infinity) {
   if (!await publicUrl(url)) return { error: 'Non-public URL refused' };
   const site = attestationSite(url);
   if (site) {
@@ -1263,6 +1488,7 @@ async function extract(page, url, resume = null, contentOffset = 0) {
     // A successful HEAD is not proof that the failed GET succeeded.
     let status;
     try {
+      requestMeter.apiAttempt(url);
       const head = await page.request.head(url, { maxRedirects: 0, timeout: 6000 });
       status = head.status();
     } catch {}
@@ -1324,12 +1550,56 @@ async function extract(page, url, resume = null, contentOffset = 0) {
       if (!sameThread()) return {error: 'Reddit title navigation changed thread', error_code: 'navigation_error'};
     }
   }
+  const thread = isRedditThread(url);
   let content;
+  // Read the main document directly. Locator.evaluate first resolves a selector
+  // in Playwright's injected world; that step can time out on a live Reddit page.
+  const readShell = async () => {
+    const shellUntil = Date.now() + (status >= 400 ? 2500 : 10000);
+    const until = Math.min(deadlineAt, shellUntil);
+    const readDocument = () => beforeRedditDeadline(until, () => page.evaluate(function readRedditShell() {
+      if (!document.body) return null;
+      const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let text = '';
+      for (let n = 0, node; n < 512 && text.length < 2000 && (node = walk.nextNode()); n++) {
+        if (node.parentElement?.closest('script,style,noscript,[hidden],[aria-hidden="true"]')) continue;
+        text += (node.nodeValue || '').slice(0, 2000 - text.length) + ' ';
+      }
+      return text.slice(0, 2000).trim();
+    })).catch(error => {
+      if (error instanceof RedditDeadline && shellUntil < deadlineAt)
+        throw new Error('page.evaluate: Timeout reading Reddit shell');
+      throw error;
+    });
+    const identity = page.url();
+    for (let attempt = 0; attempt < 20 && Date.now() < until; attempt++) {
+      const sample = await readDocument();
+      if (sample !== null) return sample;
+      // DOMContentLoaded can belong to the previous document during Reddit's
+      // same-thread navigation. Wait for the new body itself, not that event.
+      if (status >= 400 || (page.url() !== identity && !sameRedditThread(url, page.url())) ||
+          Date.now() + 400 >= until) break;
+      await beforeRedditDeadline(until, () => page.waitForTimeout(400));
+    }
+    throw new Error('Reddit document body not ready');
+  };
   try {
-    content = await page.locator('body').innerText({ timeout: status >= 400 ? 2500 : 10000 });
+    content = thread ? await readShell() : await page.locator('body').innerText({timeout: status >= 400 ? 2500 : 10000});
   } catch (error) {
     if (status >= 400) return browserHttpError(status);
-    throw error;
+    if (!thread) throw error;
+    const failure = workerFailure(error, 'reddit_shell');
+    if (failure.error_code === 'cdp_unavailable' || failure.error_code === 'worker_timeout') return failure;
+    // A renderer/context race can surface as a generic Playwright error. Repeat
+    // only this side-effect-free read once; recheck identity, never repeat HTTP.
+    try {
+      const changed = {error:'Reddit shell navigation changed thread', error_code:'navigation_error', error_stage:'reddit_shell'};
+      if (!sameRedditThread(url, page.url())) return changed;
+      await beforeRedditDeadline(deadlineAt, () => page.waitForLoadState('domcontentloaded', {timeout: 8000}));
+      if (!sameRedditThread(url, page.url())) return changed;
+      content = await readShell();
+      if (!sameRedditThread(url, page.url())) return changed;
+    } catch (retryError) { return workerFailure(retryError, 'reddit_shell'); }
   }
   let humanAction = null;
   try { humanAction = await pageHumanAction(page, finalUrl, title, content); } catch {}
@@ -1338,6 +1608,8 @@ async function extract(page, url, resume = null, contentOffset = 0) {
   if (status && status >= 400) return browserHttpError(status);
   if (challenge(title, content)) return { error: 'Browser challenge page' };
   if (loginOrConsentShell(title, content)) return { error: 'Browser login or consent shell' };
+  if (thread && !sameRedditThread(url, page.url()))
+    return {error: 'Reddit shell navigation changed thread', error_code: 'navigation_error', error_stage: 'reddit_shell'};
   if (xPostIdentity(url)) {
     const expected = xPostIdentity(url), actual = xPostIdentity(page.url());
     if (!actual || actual.id !== expected.id || actual.author !== expected.author)
@@ -1346,20 +1618,30 @@ async function extract(page, url, resume = null, contentOffset = 0) {
     const cards = census.cards || [];
     if (!cards.length || cards[0].id !== expected.id)
       return {error: 'X post has no verified original card', error_code: 'discussion_unverified'};
+    const note = census.login_gated_omitted_conversation ? 'further conversation requires login and was not read'
+      : census.signed_in && census.certified ? 'signed-in view: every reply visible to this account was read to the end of the thread'
+      : `conversation completeness unverified${census.unverified_reason ? ` (${census.unverified_reason})` : ''}`;
     const text = [title, ...cards.map((card, index) =>
       `${index ? 'Reply' : 'Post'} https://x.com/${card.author}/status/${card.id}\n@${card.author}\n${card.body}`),
       `[Hermes: browser-visible X discussion: ${cards.length - 1} ID-backed replies; ` +
       `displayed reply counter: ${census.displayed_replies ?? 'unknown'} (not an accessible-reply count); ` +
-      `${census.login_gated_omitted_conversation ? 'further conversation requires login and was not read' : 'conversation completeness unverified'}.]`].join('\n\n');
+      `${note}.]`].join('\n\n');
     const segment = pageTextSegment(text, contentOffset, true);
     if (!segment) return {error: 'Extract text offset is beyond X discussion', error_code: 'invalid_continuation'};
+    // The title is read before X hydrates; by the end of the census it carries the post's own text.
+    // If X still shows its bare name, the original post's own opening line is the honest title.
+    if (!title || title.length < 12) title = await page.title().catch(() => title) || title;
+    if (!title || title.length < 12) title = `@${cards[0].author}: ${cards[0].body.replace(/\s+/g, ' ').slice(0, 120)}`;
     return {url, final_url: page.url(), title, ...segment,
       x_ui_certified: census.certified, x_ui_post_id: expected.id,
       x_ui_cards: cards, x_ui_reply_count: cards.length - 1,
       x_displayed_replies: census.displayed_replies,
+      x_signed_in: census.signed_in,
       x_login_gated_omitted_conversation: census.login_gated_omitted_conversation,
+      x_media_only_cards: census.media_only_cards,
       x_ui_remaining_controls: census.remaining_controls,
       x_ui_unseen_hidden_cards: census.unseen_hidden_cards,
+      x_ui_unverified_reason: census.certified ? null : census.unverified_reason || null,
       coverage: census.certified ? 'full' : 'partial', partial: !census.certified};
   }
   let redditSessionFingerprint = null;
@@ -1373,16 +1655,16 @@ async function extract(page, url, resume = null, contentOffset = 0) {
       // Do not issue an actionable login ticket without a verified login form.
       return { error: 'Reddit signed-in browser session not verified after navigation' };
     }
-    // Bind process-local continuation to the same durable browser session.
-    // A fingerprint is not a cookie and is never returned in a tool result.
+    // Bind an in-process continuation to the same durable browser session. A durable
+    // archive checkpoint carries no fingerprint: the signed-in check above already
+    // proved this session, and its cursors are validated on use.
     redditSessionFingerprint = require('node:crypto').createHash('sha256')
       .update(String(session.value || '')).digest('hex');
-    if (resume && resume.sessionFingerprint !== redditSessionFingerprint)
+    if (resume && resume.sessionFingerprint && resume.sessionFingerprint !== redditSessionFingerprint)
       return {error: 'Reddit browser session changed; restart extraction', error_code: 'auth_unverified'};
   }
-  const thread = isRedditThread(url);
   if (thread) {
-    const structured = await authenticatedRedditComments(page, url, {resume, contentOffset});
+    const structured = await authenticatedRedditComments(page, url, {resume, contentOffset, maxRequests, deadlineAt});
     if (structured) {
       if (structured.reddit_continuation)
         structured.reddit_continuation.sessionFingerprint = redditSessionFingerprint;
@@ -1410,8 +1692,8 @@ async function extract(page, url, resume = null, contentOffset = 0) {
         hasUiCursor = Boolean(pageCursors?.partials?.some(partial => partial.cursor || partial.actionable));
       }
     } catch {}
-    const ui = hasUiCursor || resume ? await traverseRedditPartials(page, url, {resume}) : null;
-    if (ui?.complete || ui?.continuation) {
+    const ui = hasUiCursor || resume ? await traverseRedditPartials(page, url, {resume, maxRequests, deadlineAt}) : null;
+    if (ui?.complete || ui?.continuation || ui?.error) {
       const readable = ui.comments.filter(row => row.state === 'active' && row.body.trim());
       const uiText = [title, 'Comments Section', ...readable.map(row =>
         `${/^[\w-]{2,30}$/.test(row.author) ? 'u/' + row.author : 'Comment ' + row.id}\n${row.body}`)].join('\n\n');
@@ -1425,9 +1707,12 @@ async function extract(page, url, resume = null, contentOffset = 0) {
         reddit_ui_placeholder_cards: ui.placeholderCards,
         reddit_ui_missing_bodies: ui.missingBodies,
         reddit_ui_remaining_controls: ui.remaining, reddit_ui_pending_loaders: 0,
-        reddit_ui_certified: complete, reddit_partial_requests: ui.requests,
+        reddit_ui_certified: complete, reddit_partial_requests: ui.requests, reddit_partial_failures: ui.failureKinds,
         reddit_comments: ui.comments,
         remaining_more_replies: ui.remaining,
+        ...(ui.deadlineReached ? {reddit_deadline_exhausted: true} : {}),
+        ...(ui.interrupted ? {reddit_cursor_interrupted: true} : {}),
+        ...(resume ? {reddit_resumed: true} : {}),
         coverage: complete ? 'full' : 'partial', partial: !complete};
       if (ui.continuation) {
         ui.continuation.sessionFingerprint = redditSessionFingerprint;
@@ -1441,6 +1726,7 @@ async function extract(page, url, resume = null, contentOffset = 0) {
   let commentCount = null;
   let domCensus = null;
   if (thread) {
+    content = await page.locator('body').innerText({ timeout: 10000 });
     if (!/comments section|\b0 comments\b|комментарии/i.test(content)) return { error: 'Reddit thread comments missing' };
     expansion = await expandRedditReplies(page, finalUrl);
     if (expansion.error) return { error: expansion.error };
@@ -1496,44 +1782,79 @@ async function extract(page, url, resume = null, contentOffset = 0) {
 function classifyWorkerError(error) {
   const message = String(error);
   if (/page\.goto.*(?:Timeout|timed out)/is.test(message)) return 'navigation_timeout';
-  if (/page\.title: Execution context was destroyed, most likely because of a navigation/.test(message))
+  if (/Execution context was destroyed, most likely because of a navigation|Cannot find (?:execution )?context with specified id|Inspected target navigated/i.test(message))
     return 'navigation_error';
   if (/page\.goto|ERR_HTTP_RESPONSE_CODE_FAILURE/i.test(message)) return 'navigation_error';
-  if (/(?:locator\.innerText|page\.evaluate|page\.waitForFunction).*?(?:Timeout|timed out)/is.test(message))
+  if (/(?:locator\.(?:innerText|evaluate)|page\.evaluate|page\.waitForFunction).*?(?:Timeout|timed out)/is.test(message))
     return 'parser_timeout';
   if (/connectOverCDP|browser\.newContext|Target closed/i.test(message)) return 'cdp_unavailable';
   return 'worker_error';
 }
 
+function workerFailure(error, fallbackStage) {
+  const message = String(error);
+  const cdpStage = /connectOverCDP/i.test(message) ? 'cdp_attach' :
+    /Target(?: page, context or browser has been)? closed/i.test(message) ? 'cdp_target_closed' : null;
+  const error_stage = cdpStage || fallbackStage;
+  const error_code = error instanceof RedditDeadline ? 'worker_timeout' :
+    cdpStage ? 'cdp_unavailable' : classifyWorkerError(error);
+  const error_reason = fallbackStage !== 'reddit_shell' ? null :
+    /Reddit document body not ready/i.test(message) ? 'empty_document' :
+    /execution context|Cannot find context|Inspected target navigated/i.test(message) ? 'context_changed' :
+    /Frame was detached|frame got detached/i.test(message) ? 'frame_detached' :
+    /is not a function|is not defined|Cannot read properties|TypeError|ReferenceError/i.test(message) ? 'dom_script_failure' :
+    /Protocol error/i.test(message) ? 'cdp_protocol_failure' :
+    /page\.waitForLoadState/i.test(message) ? 'document_load_failure' :
+    /page\.evaluate/i.test(message) ? 'document_evaluation_failure' : 'unclassified_shell_error';
+  return {error: error_code, error_code, ...(error_stage ? {error_stage} : {}), ...(error_reason ? {error_reason} : {})};
+}
+
 module.exports = { classifyWorkerError, searchEngine, extract, scanRedditPartials, traverseRedditPartials,
-  authenticatedRedditComments, collectXDiscussion, scanXDiscussionFrame };
+  authenticatedRedditComments, collectXDiscussion, scanXDiscussionFrame, watchOwnedPopups };
 
 if (require.main === module) (async () => {
   const [action, value] = process.argv.slice(2);
-  if (!['search', 'extract'].includes(action) || !value) throw new Error('usage: browser_worker.js search|extract VALUE');
-  const browser = await chromium.connectOverCDP('http://127.0.0.1:9224', { timeout: 15000 });
+  if (!['search', 'extract', 'inspect-search-tab', 'retry-search'].includes(action) || !value)
+    throw new Error('usage: browser_worker.js search|extract|inspect-search-tab|retry-search VALUE');
+  const started = Date.now();
+  const boundedReddit = action === 'extract' && isRedditThread(value);
+  const port = process.env.HERMES_LOCAL_BROWSER_CDP_PORT ?? '9224';
+  if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) throw new Error('Invalid local browser TCP port');
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 15000 });
   const context = browser.contexts()[0];
   if (!context) throw new Error('persistent Chromium context absent');
-  let page;
+  let page, closePopups;
   try {
     if (action === 'extract') {
       page = await context.newPage();
+      requestMeter.observePage(page);
       await recordOwnedPage(page);
+      closePopups = watchOwnedPopups(page);
       await guardNavigation(page);
     }
     const raw = action === 'extract' && ['resume','options'].includes(process.argv[4])
       ? JSON.parse(require('node:fs').readFileSync(0, 'utf8')) : null;
     const resume = process.argv[4] === 'options' ? raw?.resume : raw;
-    const contentOffset = process.argv[4] === 'options' ? raw?.contentOffset : 0;
-    const result = action === 'search' ? await search(context, value) :
-      await extract(page, value, resume, contentOffset);
+    const contentOffset = process.argv[4] === 'options' ? (raw?.contentOffset ?? 0) : 0;
+    // The owner's archive adapter caps cursor POSTs per call; the public tool keeps the default budget.
+    const maxRequests = Number.isSafeInteger(raw?.maxRequests) && raw.maxRequests >= 0 ? raw.maxRequests : Infinity;
+    const privateInput = ['inspect-search-tab','retry-search'].includes(action)
+      ? JSON.parse(fs.readFileSync(0,'utf8')) : null;
+    const result = action === 'search' ? await search(context, value, {hold:process.env.HERMES_SEARCH_HANDOFF === '1'})
+      : action === 'inspect-search-tab' ? await inspectSearchTab(context, privateInput)
+      : action === 'retry-search' ? await search(context, privateInput.query, {retryEngine:value})
+      : boundedReddit ? await beforeRedditDeadline(started + REDDIT_RESULT_MS,
+        () => extract(page, value, resume, contentOffset, maxRequests, started + REDDIT_WORK_MS))
+      : await extract(page, value, resume, contentOffset, maxRequests);
+    // Let the Python boundary normalize typed worker failures just like thrown errors.
+    if (result.error_stage && result.error) process.exitCode = 1;
     process.stdout.write(JSON.stringify(result));
   } finally {
+    await closePopups?.();
     if (page) await page.close().catch(() => {});
     await browser.close().catch(() => {}); // CDP disconnect only; persistent browser stays alive.
   }
 })().catch(error => {
-  const error_code = classifyWorkerError(error);
-  process.stdout.write(JSON.stringify({ error: error_code, error_code }));
+  process.stdout.write(JSON.stringify(workerFailure(error)));
   process.exitCode = 1;
 });

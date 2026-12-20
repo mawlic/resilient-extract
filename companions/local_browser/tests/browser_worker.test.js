@@ -8,6 +8,22 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+test('worker records and closes only popups of its own page, including nested popups', async () => {
+  const {watchOwnedPopups} = require('../browser_worker.js');
+  const {EventEmitter} = require('node:events');
+  const closed = [], recorded = [];
+  const page = name => Object.assign(new EventEmitter(), {name, close: async () => closed.push(name)});
+  const parent = page('parent'), child = page('child'), grandchild = page('grandchild'), other = page('other');
+  const finish = watchOwnedPopups(parent, p => recorded.push(p.name));
+  parent.emit('popup', child);
+  child.emit('popup', grandchild);
+  other.emit('popup', page('unrelated'));
+  await finish();
+  assert.deepEqual(recorded, ['child', 'grandchild']);
+  assert.deepEqual(closed, ['grandchild', 'child']);
+  assert.equal(parent.listenerCount('popup'), 0);
+});
+
 test('Reddit DOM evidence does not attribute a nested reply body to its parent', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'browser_worker.js'), 'utf8');
   const sandbox = {require, module: {exports: {}}, process, URL};
@@ -89,6 +105,7 @@ test('navigation errors remain a safe generic category', () => {
 
 test('body read timeout is a typed parser failure rather than generic worker error', () => {
   assert.equal(classifyWorkerError(new Error('locator.innerText: Timeout 10000ms exceeded at https://example.org/?token=secret')), 'parser_timeout');
+  assert.equal(classifyWorkerError(new Error('locator.evaluate: Timeout 10000ms exceeded at https://example.org/?token=secret')), 'parser_timeout');
 });
 
 test('page target closure is not confused with CDP connection loss', () => {

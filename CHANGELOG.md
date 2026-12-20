@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.5 / Local Browser 0.2.1
+
+Consolidates the deployed extraction and Local Browser source into one release. Includes signed-in X evidence and resumable Reddit handling, distinguishes non-actionable browser diagnostics from human-action notices, and ships the profile-local tab janitor with the same code as its lease producers. Chromium stays on loopback; a profile can choose its own port without sharing its lease files or browser identity.
+
 ## 2.0.4
 
 Allows the authenticated Ozon adapter to use the existing assistant-owned Chrome through an explicit validated loopback CDP endpoint. Preserves the legacy endpoint default and exact-tab ownership.

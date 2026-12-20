@@ -1,5 +1,6 @@
 """Offline regression checks using the Hermes checkout on PYTHONPATH."""
 import importlib.util
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -131,6 +132,88 @@ class RedditContract(unittest.TestCase):
         self.assertEqual(result['reddit_ui_expanded'], 12)
         self.assertTrue(result['reddit_ui_certified'])
         self.assertEqual(result['coverage'], 'full')
+
+    # Durable cross-run resume (owner's archive checkpoint) through the private adapter kwarg.
+    STATE = {'route': '/svc/shreddit/more-comments/r/programming/t3_abc123', 'queue': [], 'visited': [],
+             'comments': [], 'missingCursors': [], 'jsonPending': ['m1'], 'knownIds': ['one']}
+
+    def test_resume_state_reaches_the_worker_only_for_a_single_reddit_thread(self):
+        payload = {'url': URL, 'final_url': URL, 'title': 'Story', 'content': 'Story\nComments Section\nu/reader\nA reply',
+                   'reddit_reply_count': 1, 'reddit_comment_count': 1, 'coverage': 'full', 'partial': False}
+        with patch.object(module, '_worker', return_value=payload) as worker:
+            result = module.LocalBrowserProvider().extract([URL], archive_full=True, resume_state=dict(self.STATE))[0]
+        worker.assert_called_once_with('extract', URL, self.STATE, None, None)
+        self.assertNotIn('error', result)
+        self.assertNotIn('resume_state', result)
+        self.assertNotIn('_checkpoint_state', result)
+
+    def test_cursor_post_budget_reaches_the_worker_only_for_archive_reads(self):
+        payload = {'url': URL, 'final_url': URL, 'title': 'Story', 'content': 'Story\nComments Section\nu/reader\nA reply',
+                   'reddit_reply_count': 1, 'reddit_comment_count': 1, 'coverage': 'full', 'partial': False}
+        with patch.object(module, '_worker', return_value=payload) as worker:
+            module.LocalBrowserProvider().extract([URL], archive_full=True, max_cursor_requests=40)
+            worker.assert_called_once_with('extract', URL, None, None, 40)
+            worker.reset_mock()
+            # Not a public-tool knob: it needs archive_full, one Reddit URL and a bounded integer.
+            for kwargs in ({'max_cursor_requests': 40}, {'archive_full': True, 'max_cursor_requests': -1},
+                           {'archive_full': True, 'max_cursor_requests': 1001},
+                           {'archive_full': True, 'max_cursor_requests': '40'}):
+                result = module.LocalBrowserProvider().extract([URL], **kwargs)[0]
+                self.assertEqual(result['error_code'], 'invalid_continuation')
+            result = module.LocalBrowserProvider().extract([URL, URL], archive_full=True, max_cursor_requests=40)[0]
+            self.assertEqual(result['error_code'], 'invalid_continuation')
+            worker.assert_not_called()
+
+    def test_invalid_resume_state_is_refused_before_any_worker_call(self):
+        bad = [dict(self.STATE, route='https://evil.example/more'),
+               dict(self.STATE, route='/svc/shreddit/more-comments/r/x/t3_abc123/extra'),
+               {**self.STATE, 'queue': 'not-a-list'}]
+        with patch.object(module, '_worker', return_value={}) as worker:
+            for state in bad:
+                result = module.LocalBrowserProvider().extract([URL], archive_full=True, resume_state=state)[0]
+                self.assertEqual(result['error_code'], 'invalid_continuation')
+            # Not combinable with the in-process token, the text offset, or several URLs.
+            for kwargs in ({'resume_state': dict(self.STATE), 'continuation_token': 'x' * 40},
+                           {'resume_state': dict(self.STATE), 'content_offset': 0}):
+                result = module.LocalBrowserProvider().extract([URL], **kwargs)[0]
+                self.assertEqual(result['error_code'], 'invalid_continuation')
+            result = module.LocalBrowserProvider().extract([URL, URL], resume_state=dict(self.STATE))[0]
+            self.assertEqual(result['error_code'], 'invalid_continuation')
+        worker.assert_not_called()
+
+    def test_continuation_state_accessor_returns_a_detached_copy_bound_to_the_url(self):
+        provider = module.LocalBrowserProvider()
+        token = module._remember_reddit_continuation(URL, dict(self.STATE, sessionFingerprint='f' * 64))
+        state = provider.reddit_continuation_state(token, URL)
+        self.assertEqual(state['jsonPending'], ['m1'])
+        state['queue'].append('mutated')
+        self.assertEqual(module._get_reddit_continuation(token, URL)['queue'], [])
+        self.assertIsNone(provider.reddit_continuation_state(token, URL + 'other/'))
+        self.assertIsNone(provider.reddit_continuation_state('unknown', URL))
+        self.assertIsNone(provider.reddit_continuation_state(None, URL))
+        self.assertNotIn(token, json.dumps(state))
+
+    def test_refused_queue_is_checkpointable_by_the_archive_but_not_resumable_by_the_public_tool(self):
+        state = dict(self.STATE, queue=[{'src': 'https://www.reddit.com/svc/shreddit/more-comments/r/programming/t3_abc123?x=1', 'cursor': 'c'}])
+        payload = {'url': URL, 'final_url': URL, 'title': 'Story', 'content': 'Story\nComments Section\nu/reader\nA reply',
+                   'reddit_reply_count': 1, 'reddit_comment_count': 3, 'coverage': 'partial', 'partial': True,
+                   'reddit_source': 'authenticated-json', 'reddit_json_comment_nodes': 1, 'remaining_more_replies': 1,
+                   'reddit_partial_failures': {'statusOrType': 1, 'responseStatus': 403, 'denialStatus': 403},
+                   'reddit_continuation': state}
+        fresh = lambda *args, **kwargs: json.loads(json.dumps(payload))
+        with patch.object(module, '_worker', side_effect=fresh):
+            public = module.LocalBrowserProvider().extract([URL])[0]
+            archived = module.LocalBrowserProvider().extract([URL], archive_full=True)[0]
+        self.assertNotIn('reddit_continuation_token', public)
+        self.assertEqual(public['reddit_partial_failures']['denialStatus'], 403)
+        token = archived['reddit_continuation_token']
+        state_copy = module.LocalBrowserProvider().reddit_continuation_state(token, URL)
+        self.assertEqual([p['cursor'] for p in state_copy['queue']], ['c'])
+        # An ordinary unfinished (not refused) queue stays resumable for the public tool.
+        payload['reddit_partial_failures'] = {}
+        with patch.object(module, '_worker', side_effect=fresh):
+            public = module.LocalBrowserProvider().extract([URL])[0]
+        self.assertIn('reddit_continuation_token', public)
 
 
 if __name__ == '__main__':

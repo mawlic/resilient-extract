@@ -1,0 +1,1160 @@
+diff --git a/agent/web_search_provider.py b/agent/web_search_provider.py
+index d4b43a9a0dfc52d118cd216ccfa8344b3fc06cec..8763293a6bca1b2b0652a2d71bb8f2a79ab20588 100644
+--- a/agent/web_search_provider.py
++++ b/agent/web_search_provider.py
+@@ -8,7 +8,9 @@ exa, parallel, tavily, keenable, firecrawl) implements; registered via
+ Response shapes (legacy contract, the tool wrapper does not translate)::
+ 
+     search:  {"success": True, "data": {"web": [{"title", "url", "description", "position"}, ...]}}
+-    extract: {"success": True, "data": [{"url", "title", "content", "raw_content", "metadata"}, ...]}
++    extract: [{"url", "title", "content", "raw_content", "metadata"?, "error"?,
++               "coverage"?: "full"|"partial"|"unverified"|"blocked",
++               "backend_used"?, "attempted_backends"?}, ...]
+     failure: {"success": False, "error": str}
+ """
+ 
+@@ -86,6 +88,12 @@ class WebSearchProvider(ProviderBase):
+         the dispatcher awaits coroutine functions)."""
+         return False
+ 
++    # Composite extract providers may own their own validated route/fallback policy.
++    # Opt in to suppress the core's additional keyless whole-batch rescue. Opt-in
++    # providers must report per-URL coverage (full/partial/unverified/blocked);
++    # only explicit full coverage can enter the extraction cache.
++    owns_extract_rescue = False
++
+     def search(self, query: str, limit: int = 5) -> dict[str, Any]:
+         """Execute a web search. Callers gate on :meth:`supports_search`."""
+         raise NotImplementedError(
+@@ -94,8 +102,11 @@ class WebSearchProvider(ProviderBase):
+ 
+     def extract(self, urls: list[str], **kwargs: Any) -> Any:
+         """Extract content from URLs (callers gate on :meth:`supports_extract`); may be ``async def``.
+-        Returns ``[{"url", "title", "content", "raw_content", "metadata"?, "error"?}, ...]`` (``error``
+-        only on per-URL failure). Ignore unknown ``kwargs`` (``format``, ``include_raw``, ``max_chars``)."""
++        Returns per-URL entries (``error`` only on failure). Providers that own their own
++        extraction rescue must set ``owns_extract_rescue = True`` and emit explicit ``coverage``;
++        only ``full`` pages without error/partial/policy block are cached. Legacy providers
++        retain their historical implicit-full success semantics. Ignore unknown ``kwargs``
++        (``format``, ``include_raw``, ``max_chars``)."""
+         raise NotImplementedError(
+             f"{self.name} does not support extract (override supports_extract)"
+         )
+diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
+index 14ff1da6323928d4fae03c2d0f9582e9b9d5871b..5f766e69afec608e8290de8517e04cd2ccc55568 100644
+--- a/hermes_cli/config_defaults.py
++++ b/hermes_cli/config_defaults.py
+@@ -376,6 +376,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
+         "backend": "",           # shared fallback — applies to both search and extract
+         "search_backend": "",    # per-capability override for web_search (e.g. "searxng")
+         "extract_backend": "",   # per-capability override for web_extract (e.g. "native")
++        "authenticated_extract_domains": [],
+         # per-page char budget for web_extract; larger pages truncate, full text kept in cache/web
+         "extract_char_limit": 15000,
+         # Keyless free-tier ring: with NO web backend configured or keyed, web_search/web_extract
+diff --git a/plugins/web/firecrawl/provider.py b/plugins/web/firecrawl/provider.py
+index 2e304a50a659c3f230da3a3c949812d7ce9f2f72..a8fa19b841cd852debcb536cf48180a2466a9cdd 100644
+--- a/plugins/web/firecrawl/provider.py
++++ b/plugins/web/firecrawl/provider.py
+@@ -79,6 +79,9 @@ def _get_direct_firecrawl_config() -> Optional[tuple]:
+     required so an unconfigured install never silently routes to it)."""
+     api_key = _env("FIRECRAWL_API_KEY")
+     api_url = _env("FIRECRAWL_API_URL").rstrip("/")
++    if api_url and not api_key:
++        # Current OSS v2 rejects Cloud SDK default cache options. Keep its supported REST payload.
++        return "rest", {"api_url": api_url}, ("direct-rest", api_url, None)
+     if api_key or api_url:
+         return "sdk", {k: v for k, v in (("api_key", api_key), ("api_url", api_url)) if v}, ("direct", api_url or None, api_key or None)
+     if _is_explicit_firecrawl_selection():
+@@ -216,7 +219,7 @@ def _get_firecrawl_client(capability: Optional[str] = None) -> Any:
+     cached = getattr(wt, "_firecrawl_client", None)
+     if cached is not None and getattr(wt, "_firecrawl_client_config", None) == client_config:
+         return cached
+-    wt._firecrawl_client = _KeylessFirecrawlClient(api_url=kwargs["api_url"]) if client_mode == "keyless" else Firecrawl(**kwargs)
++    wt._firecrawl_client = _KeylessFirecrawlClient(api_url=kwargs["api_url"]) if client_mode in {"keyless", "rest"} else Firecrawl(**kwargs)
+     wt._firecrawl_client_config = client_config
+     return wt._firecrawl_client
+ 
+diff --git a/tools/web_auth_policy.py b/tools/web_auth_policy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..71f8e20275820356b9ba0dfc998f00c13687a047
+--- /dev/null
++++ b/tools/web_auth_policy.py
+@@ -0,0 +1,46 @@
++"""Authenticated web_extract origin policy; independent of provider metadata or cache state.
++
++Only explicitly listed DNS hosts and their subdomains require a signed-in extraction
++route. Config entries are bare hostnames, not globs, URLs, or cookie values.
++"""
++
++from urllib.parse import urlsplit, unquote
++
++AUTH_EXTRACT_BACKENDS = frozenset({"resilient-extract", "local-browser"})
++
++
++def provider_requires_authenticated_origin(provider, url: str) -> bool:
++    """A browser provider may protect its own signed-in origins even before global opt-in."""
++    policy = getattr(provider, "requires_authenticated_origin", None)
++    if not callable(policy):
++        return False
++    try:
++        return bool(policy(url))
++    except Exception:
++        return True  # a broken origin guard must never authorize anonymous rescue/storage
++
++
++def is_authenticated_extract_url(url: str) -> bool:
++    """Match web.authenticated_extract_domains by DNS label boundary, never by substring."""
++    from tools.web_tools import _load_web_config
++
++    try:
++        entries = _load_web_config().get("authenticated_extract_domains")
++        if not isinstance(entries, list):
++            return False
++        parsed = urlsplit(url)
++        host = unquote(parsed.hostname or "").encode("idna").decode("ascii").lower().rstrip(".")
++        if parsed.scheme.lower() not in ("http", "https") or not host:
++            return False
++        for entry in entries:
++            if not isinstance(entry, str):
++                continue
++            domain = entry.strip().lower().rstrip(".")
++            if (domain and "." in domain and all(
++                    part and all(c.isascii() and (c.isalnum() or c == "-") for c in part)
++                    for part in domain.split("."))
++                    and (host == domain or host.endswith("." + domain))):
++                return True
++    except (TypeError, ValueError):
++        pass
++    return False
+diff --git a/tools/web_result_cache.py b/tools/web_result_cache.py
+index a839f46652643ff93aa9b32998cac50c21ee38a8..8d40174b712d75475653f92eae8f8e9ccfa384ea 100644
+--- a/tools/web_result_cache.py
++++ b/tools/web_result_cache.py
+@@ -108,6 +108,10 @@ class SearchMemo:
+         """Cache a SUCCESSFUL response for the bucketed key."""
+         if not cache_enabled() or not isinstance(response, dict) or not response.get("success"):
+             return
++        data = response.get("data")
++        if (response.get("auth_recovery_required") or
++                isinstance(data, dict) and data.get("auth_recovery_required")):
++            return  # An authenticated retry of the same query must hit the browser, not stale login state.
+         key = self._key(provider, query, limit)
+         with self._store_lock:
+             now = hermes_time.deadline_clock()  # opportunistic expiry sweep bounds memory
+@@ -258,18 +262,23 @@ def _is_local_dev_url(url: str) -> bool:
+ 
+ 
+ def _cacheable(url: str) -> bool:
+-    """Extract-cache gate: enabled, not a local-dev host, not user-exempted."""
+-    return cache_enabled() and not (_is_local_dev_url(url) or _is_cache_exempt_host(url))
++    """Extract-cache gate: enabled, not a local-dev or authenticated host, not user-exempted."""
++    from tools.web_auth_policy import is_authenticated_extract_url
++    return (not is_authenticated_extract_url(url) and cache_enabled()
++            and not (_is_local_dev_url(url) or _is_cache_exempt_host(url)))
+ 
+ 
+-def extract_cache_get(url: str, format: Optional[str] = None, provider: str = "") -> Optional[dict]:
+-    """Return {'url','title','content'} for a fresh cached page, else None."""
++def extract_cache_get(url: str, format: Optional[str] = None, provider: str = "",
++                      require_coverage: bool = False) -> Optional[dict]:
++    """Return a fresh cached page; managed providers reject pre-contract entries without full coverage."""
+     if not _cacheable(url):
+         return None
+     with _index_lock:
+         entry = _load_index().get(_url_digest(url, format, provider))
+     if not entry or (time.time() - float(entry.get("fetched_at", 0))) >= ttl_seconds():
+         return None
++    if require_coverage and _cache_outcome(entry.get("outcome")).get("coverage") != "full":
++        return None
+     try:
+         file_path, cache_root = Path(entry["file"]), _cache_dir()
+         # The index is plain JSON on disk; never let a tampered entry read outside cache/web.
+@@ -284,7 +293,7 @@ def extract_cache_get(url: str, format: Optional[str] = None, provider: str = ""
+         return None
+     logger.info("web_extract cache hit: %s", url)
+     return {"url": url, "title": entry.get("title", ""), "content": content, "error": None, "cached": True,
+-            "final_url": entry.get("final_url") or url}
++            "final_url": entry.get("final_url") or url, **_cache_outcome(entry.get("outcome"))}
+ 
+ 
+ def _content_sha(content: str) -> str:
+@@ -311,12 +320,15 @@ def extract_cache_record_final_url(
+ 
+ 
+ def extract_cache_put(
+-    url: str, content: str, title: str = "", format: Optional[str] = None, provider: str = ""
++    url: str, content: str, title: str = "", format: Optional[str] = None, provider: str = "",
++    outcome: Optional[dict] = None,
+ ) -> bool:
+     """Store one successful extraction's full clean text for TTL reuse; pages over the truncate-store
+     ceiling are not cached (serving a capped copy back as if whole would silently lose the tail).
+     True only when this call wrote the entry."""
+-    if not content or not _cacheable(url):
++    if (not content or not _cacheable(url) or (outcome is not None and
++            (outcome.get("error") or outcome.get("partial") or outcome.get("blocked_by_policy")
++             or outcome.get("coverage", "full") != "full"))):
+         return False
+     try:
+         from tools.web_tools_truncate import MAX_STORED_TEXT_CHARS
+@@ -330,9 +342,21 @@ def extract_cache_put(
+             index[_url_digest(url, format, provider)] = {
+                 "url": url, "file": str(file_path), "title": title or "", "fetched_at": time.time(),
+                 "content_sha256": _content_sha(content),
++                "outcome": _cache_outcome(outcome),
+             }
+             _save_index(index)
+         return True
+     except Exception as exc:
+         logger.debug("Failed to cache web extract for %s: %s", url, exc)
+         return False
++
++
++def _cache_outcome(outcome: Optional[dict]) -> dict:
++    """Only public, bounded provenance survives the disk cache; never persist raw metadata."""
++    if not isinstance(outcome, dict):
++        return {}
++    from tools.web_tools_truncate import _bounded_route_fields
++    fields = _bounded_route_fields(outcome)
++    if outcome.get("coverage") == "full":
++        fields["coverage"] = "full"
++    return fields
+diff --git a/tools/web_tools.py b/tools/web_tools.py
+index 1226895be45bb168774be1bb5c857f9961d55055..24374be87ec42ed4a6c698eda40631a01223c2cb 100644
+--- a/tools/web_tools.py
++++ b/tools/web_tools.py
+@@ -12,7 +12,9 @@ Debug: ``WEB_TOOLS_DEBUG=true`` writes ``logs/web_tools_debug_<UUID>.json``.
+ import json
+ import logging
+ import os
++import re
+ from typing import Any, List, Optional, overload
++from urllib.parse import urlsplit
+ # Per-vendor client cache slots; plugins read/write these via tools.web_tools (tests reset them to None).
+ _firecrawl_client = _firecrawl_client_config = _parallel_client = _async_parallel_client = _exa_client = None
+ 
+@@ -367,6 +369,26 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
+     would make the one-shot ring fallback sticky for a whole TTL."""
+     from tools.web_result_cache import bucket_limit, search_memo, slice_search_response
+ 
++    def _annotate_rescue(served: dict, primary: dict | None = None) -> dict:
++        if not isinstance(served, dict):
++            return served
++        data = served.setdefault("data", {})
++        if not isinstance(data, dict):
++            return served
++        primary_data = (primary or {}).get("data")
++        statuses = primary_data.get("engine_status") if isinstance(primary_data, dict) else None
++        if isinstance(statuses, dict):
++            safe = {engine: value for engine in ("yandex", "google")
++                    if isinstance((value := statuses.get(engine)), str) and
++                    re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", value)}
++            if safe:
++                data["engine_status"] = safe
++        data["rescue"] = {"attempted": True, "status": "success" if served.get("success") else "failed"}
++        data["final_outcome"] = ("keyless_rescued" if served.get("success") and
++                                 data.get("rescued_from") else "managed_rescued" if served.get("success")
++                                 else "failed")
++        return served
++
+     def _paid_search() -> tuple[dict, bool]:
+         fetch_limit = bucket_limit(limit)
+         try:
+@@ -375,11 +397,11 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
+             served = _served_after_failure(str(exc), fetch_limit)
+             if served is None:
+                 raise
+-            return served, True
++            return _annotate_rescue(served), True
+         if not resp.get("success"):
+             served = _served_after_failure(str(resp.get("error", "")), fetch_limit)
+             if served is not None:
+-                return served, True
++                return _annotate_rescue(served, resp), True
+         return resp, False
+ 
+     def _served_after_failure(error: str, fetch_limit: int) -> Optional[dict]:
+@@ -402,22 +424,52 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
+     return slice_search_response(response_data, limit)
+ 
+ 
+-async def web_extract_tool(urls: list[Any], format: str | None = None, char_limit: Optional[int] = None) -> str:
++async def web_extract_tool(urls: list[Any], format: str | None = None, char_limit: Optional[int] = None,
++                           content_offset: Optional[int] = None,
++                           continuation_token: Optional[str] = None,
++                           content_snapshot: Optional[str] = None) -> str:
+     """Extract clean page content (no LLM) from URLs via the configured backend.
+ 
+     Pages over ``char_limit`` (default web.extract_char_limit or 15000) are head+tail truncated with a footer
+-    pointing at the stored full text; inline base64 images become ``[IMAGE: alt]``. URLs carrying secrets are
++    pointing at the stored full text (except authenticated origins, never stored); inline base64 images become ``[IMAGE: alt]``. URLs carrying secrets are
+     refused before any fetch; private-network URLs are blocked per entry. Returns JSON ``{"results": [...]}``.
+     """
+     normalized_urls, normalized_indices, invalid_urls, blocked = _validate_extract_urls(urls)
+     if blocked is not None:
+         return blocked
++    if content_offset is not None and (type(content_offset) is not int or content_offset < 0 or
++            len(normalized_urls) != 1 or len(urls) != 1 or
++            urlsplit(normalized_urls[0]).scheme != "https"):
++        return tool_error("content_offset requires one HTTPS URL and a nonnegative integer")
++    if content_snapshot is not None and (not isinstance(content_snapshot, str) or
++            not re.fullmatch(r"[0-9a-f]{64}", content_snapshot) or content_offset is None):
++        return tool_error("content_snapshot requires a 64-character hexadecimal digest and content_offset")
++    if content_offset is not None and content_offset > 0 and content_snapshot is None:
++        parsed_offset_url = urlsplit(normalized_urls[0])
++        legacy_discussion = ((parsed_offset_url.hostname in {"reddit.com", "www.reddit.com"} and
++                              "/comments/" in parsed_offset_url.path.lower()) or
++                             (parsed_offset_url.hostname in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"} and
++                              not parsed_offset_url.query and
++                              re.fullmatch(r"/[^/]+/status/\d+/?", parsed_offset_url.path, re.IGNORECASE)))
++        if not legacy_discussion:
++            return tool_error("content_offset for a long page requires its prior content_snapshot")
++    if continuation_token is not None and (len(normalized_urls) != 1 or len(urls) != 1 or
++            not isinstance(continuation_token, str) or
++            not re.fullmatch(r"[A-Za-z0-9_-]{32,64}", continuation_token) or
++            urlsplit(normalized_urls[0]).scheme != "https" or
++            urlsplit(normalized_urls[0]).hostname not in {"reddit.com", "www.reddit.com"} or
++            "/comments/" not in urlsplit(normalized_urls[0]).path.lower()):
++        return tool_error("continuation_token requires one HTTPS Reddit thread URL and an opaque token")
+     debug_call_data = {
+         "parameters": {"urls": normalized_urls, "format": format, "char_limit": char_limit}, "error": None,
+         "pages_extracted": 0, "pages_truncated": 0, "original_response_size": 0, "final_response_size": 0,
+         "truncation_metrics": [], "processing_applied": [],
+     }
+ 
++    def _auth_error(message: str) -> str:
++        _finish_debug("web_extract_tool", debug_call_data, message)
++        return json.dumps({"success": False, "error": message}, ensure_ascii=False)
++
+     try:
+         logger.info("Extracting content from %d URL(s)", len(normalized_urls))
+         # SSRF protection — filter private/internal URLs before any backend.
+@@ -433,12 +485,61 @@ async def web_extract_tool(urls: list[Any], format: str | None = None, char_limi
+ 
+         results = []
+         if safe_urls:
++            from tools.web_auth_policy import AUTH_EXTRACT_BACKENDS, is_authenticated_extract_url
++            from tools.tool_backend_helpers import read_web_capability_selection
+             backend = _get_extract_backend()
++            if content_offset is not None and content_snapshot is not None:
++                # The preceding segment came from the persistent local browser.
++                # A fresh composite dispatch could choose Firecrawl instead and
++                # silently hand back a different document at the same offset.
++                backend = "local-browser"
++            auth_positions = [i for i, url in enumerate(safe_urls) if is_authenticated_extract_url(url)]
+             _ensure_web_plugins_loaded()
+-            provider, error_json = _resolve_extract_provider(backend)
+-            if error_json is not None:
+-                return error_json
+-            results = await _extract_safe_urls(provider, safe_urls, format)
++            auth_provider = None
++            provider = None
++            if auth_positions and backend not in AUTH_EXTRACT_BACKENDS:
++                explicit = (_configured_backend("extract_backend") or _configured_backend("backend")
++                            or read_web_capability_selection("extract"))
++                if explicit:
++                    return _auth_error(f"Authenticated extract origin requires resilient-extract or local-browser; "
++                                       f"configured extract backend '{backend}' cannot use a signed-in session.")
++                auth_provider = next((p for name in ("resilient-extract", "local-browser")
++                                      if (p := _registered_web_provider(name)) is not None and p.supports_extract()), None)
++                if auth_provider is None:
++                    return _auth_error("Authenticated extract origin requires an available resilient-extract "
++                                       "or local-browser provider; no public backend fallback is permitted.")
++            public_positions = [i for i in range(len(safe_urls)) if i not in auth_positions]
++            if public_positions or auth_provider is None:
++                provider, error_json = _resolve_extract_provider(backend)
++                if error_json is not None:
++                    return error_json
++                assert provider is not None  # resolution without an error always yields a provider
++                if auth_positions and auth_provider is None and provider.name not in AUTH_EXTRACT_BACKENDS:
++                    return _auth_error(f"Authenticated extract origin cannot use '{provider.name}'; "
++                                       "select resilient-extract or local-browser.")
++                auth_provider = auth_provider or provider
++            fetch_options: dict[str, Any] = {}
++            if continuation_token is not None:
++                fetch_options["continuation_token"] = continuation_token
++            if content_offset is not None:
++                fetch_options["content_offset"] = content_offset
++            if not auth_positions:
++                assert provider is not None
++                results = await _extract_safe_urls(provider, safe_urls, format, **fetch_options)
++            else:
++                # Keep public failures eligible for ordinary rescue without sending an auth URL
++                # through a public provider, a disk cache, or the generic keyless ring.
++                by_position = {}
++                for positions, selected in ((public_positions, provider if public_positions else None),
++                                            (auth_positions, auth_provider)):
++                    if not positions:
++                        continue
++                    rows = await _extract_safe_urls(selected, [safe_urls[i] for i in positions], format,
++                                                    **fetch_options)
++                    for offset, position in enumerate(positions):
++                        by_position[position] = rows[offset] if offset < len(rows) else _result_entry(
++                            safe_urls[position], "Extract backend returned no result for this URL")
++                results = [by_position[i] for i in range(len(safe_urls))]
+         # Reconstruct input order across invalid, blocked, and provider entries (providers preserve
+         # the order of the safe URL list they receive).
+         if invalid_urls or ssrf_blocked:
+@@ -449,7 +550,8 @@ async def web_extract_tool(urls: list[Any], format: str | None = None, char_limi
+         debug_call_data["pages_extracted"] = len(results)
+         debug_call_data["original_response_size"] = len(json.dumps({"results": results}))
+         debug_call_data["processing_applied"].append("truncate_and_store")
+-        _truncate_results(results, _effective_char_limit(char_limit), debug_call_data)
++        _truncate_results(results, _effective_char_limit(char_limit), debug_call_data,
++                          content_offset=content_offset, expected_snapshot=content_snapshot)
+         trimmed = _trim_results(results)
+         result_json = (
+             json.dumps({"results": trimmed}, indent=2, ensure_ascii=False) if trimmed
+@@ -549,7 +651,7 @@ WEB_SEARCH_SCHEMA = {
+ 
+ WEB_EXTRACT_SCHEMA = {
+     "name": "web_extract",
+-    "description": "Extract content from web page URLs. Returns clean page content in markdown/text (no LLM summarization — fast). Also works with PDF URLs (arxiv papers, documents) — pass the PDF link directly. Pages within the char budget (default 15000) return whole; larger pages return a head+tail window with a footer telling you the full text's saved file path and the read_file call to page through the omitted middle. Inline images appear as [IMAGE: alt] placeholders; real image URLs are kept as links. If a URL fails, times out, or needs JS, login or clicks, use a browser tool instead.",
++    "description": "Extract content from web page URLs. Returns clean page content in markdown/text (no LLM summarization — fast). Also works with PDF URLs (arxiv papers, documents) — pass the PDF link directly. Pages within the char budget (default 15000) return whole; larger pages return a head+tail window with a footer. Public pages have a saved full-text path for read_file; configured authenticated origins are never stored on disk. Inline images appear as [IMAGE: alt] placeholders; real image URLs are kept as links. If a URL fails or times out, use the browser tool instead.",
+     "parameters": {
+         "type": "object",
+         "properties": {
+@@ -561,8 +663,20 @@ WEB_EXTRACT_SCHEMA = {
+             },
+             "char_limit": {
+                 "type": "integer",
+-                "description": "Optional per-page character budget sent back (default 15000). Pages larger than this are head+tail truncated with the full text stored to disk. Raise it when you need more of a long page inline.",
++                "description": "Optional per-page character budget sent back (default 15000). Pages larger than this are head+tail truncated; the full text is stored to disk only for public origins. Raise it when you need more of a long page inline.",
+                 "minimum": 2000
++            },
++            "content_offset": {
++                "type": "integer", "minimum": 0,
++                "description": "For one HTTPS URL: start at next_content_offset from a preceding extract; for long articles also pass its content_snapshot. Follow until next_content_offset is absent. Segmented browser text is not saved to disk."
++            },
++            "content_snapshot": {
++                "type": "string", "minLength": 64, "maxLength": 64,
++                "description": "The content_snapshot digest from the preceding long-page result. Required with a nonzero content_offset outside Reddit/X; rejects changed text between segments."
++            },
++            "continuation_token": {
++                "type": "string", "minLength": 32, "maxLength": 64,
++                "description": "For one signed-in Reddit thread only: resume unfinished UI cursor traversal using the opaque token returned as reddit_continuation_token. Exact same URL required; expires after 20 minutes in this provider process. No cookies, CSRF or signed-in text are stored on disk."
+             }
+         },
+         "required": ["urls"]
+@@ -579,7 +693,8 @@ registry.register(
+     name="web_extract", toolset="web", schema=WEB_EXTRACT_SCHEMA,
+     handler=lambda args, **kw: web_extract_tool(
+         args.get("urls", [])[:5] if isinstance(args.get("urls"), list) else [], "markdown",
+-        char_limit=args.get("char_limit"),
++        char_limit=args.get("char_limit"), content_offset=args.get("content_offset"),
++        continuation_token=args.get("continuation_token"), content_snapshot=args.get("content_snapshot"),
+     ),
+     check_fn=check_web_api_key, requires_env=_web_requires_env(), is_async=True, emoji="📄",
+     max_result_size_chars=100_000,
+diff --git a/tools/web_tools_extract.py b/tools/web_tools_extract.py
+index 3d60f145ec8578c566331b1cd72df8a7282cbd42..48a1996fe2deb119fcbba1c5d6fd78118758b65e 100644
+--- a/tools/web_tools_extract.py
++++ b/tools/web_tools_extract.py
+@@ -1,11 +1,11 @@
+ """web_extract helpers: URL validation, provider resolution, cache-aware dispatch.
+ 
+ Order of controls (each is a gate, never skipped by a cache hit): secret-URL
+-refusal -> SSRF filter (in web_tools.web_extract_tool) -> provider resolution
+-(strict selection) -> per-URL website policy -> disk cache -> vendor call with
+-one-shot keyless rescue -> website policy + SSRF on every page reported under a
+-URL that was not requested (redirect targets). Logs under the origin
+-(tools.web_tools) logger.
++refusal -> SSRF filter (in web_tools.web_extract_tool) -> authenticated-origin
++provider selection -> per-URL website policy -> disk cache (public URLs only)
++-> vendor call with one-shot keyless rescue only for public origins and providers
++that do not own rescue. Logs under
++the origin (tools.web_tools) logger.
+ """
+ 
+ import asyncio
+@@ -27,6 +27,41 @@ _INVALID_ITEM_ERROR = (
+     "Invalid URL item at index {}: expected a URL string or an object with a string 'url' or 'href' field"
+ )
+ 
++_REDIRECT_AUTH_ERROR = "Blocked: public URL redirected to an authenticated extract origin"
++
++
++def _block_protected_redirect(result: dict, requested: str) -> dict:
++    """Discard all provider body/metadata when a public request reaches a protected URL.
++
++    Providers disagree on whether ``url`` or ``metadata.sourceURL`` is the
++    request or the final URL. Treat either (and explicit final URLs) as an
++    independent final-origin signal; a claimed authenticated flag is not proof.
++    """
++    from tools.web_auth_policy import is_authenticated_extract_url
++    if is_authenticated_extract_url(requested):
++        return result
++    meta = result.get("metadata")
++    meta = meta if isinstance(meta, dict) else {}
++    candidates = (result.get("url"), result.get("final_url"), result.get("finalURL"),
++                  meta.get("sourceURL"), meta.get("finalURL"), meta.get("final_url"))
++    if any(is_authenticated_extract_url(value) for value in candidates if isinstance(value, str)):
++        return {"url": requested, "title": "", "content": "", "raw_content": "",
++                "error": _REDIRECT_AUTH_ERROR, "coverage": "blocked", "blocked_by_policy": True}
++    return result
++
++
++def _guard_redirect_results(results: list[dict], fetch_urls: list[str]) -> list[dict]:
++    requested = set(fetch_urls)
++    guarded = []
++    for fetched in results:
++        meta = fetched.get("metadata")
++        source = meta.get("sourceURL") if isinstance(meta, dict) else None
++        request = next((u for u in (source, fetched.get("url")) if u in requested), None)
++        if request is None:
++            request = fetch_urls[0] if len(fetch_urls) == 1 else ""
++        guarded.append(_block_protected_redirect(fetched, request))
++    return guarded
++
+ 
+ def _web_extract_url(value: Any) -> Optional[str]:
+     """URL from a model-supplied extract item (str, or dict with ``url``/``href``); None if unusable.
+@@ -64,7 +99,7 @@ def _strict_selection_error(capability: str, backend: str) -> str:
+ 
+ 
+ def _result_entry(url: str, error: Optional[str]) -> dict[str, Any]:
+-    return {"url": url, "title": "", "content": "", "error": error}
++    return {"url": url, "title": "", "content": "", "error": error, "coverage": "unverified"}
+ 
+ 
+ def _extract_error_json(error: str) -> str:
+@@ -88,6 +123,18 @@ def _merge_in_order(
+     return [merged[i] for i in range(total)]
+ 
+ 
++def _align_extract_results(urls: list[str], results: list[dict]) -> list[dict]:
++    """Composite providers must identify each URL; missing or foreign rows cannot fill a slot."""
++    pending = {url: [] for url in urls}
++    for result in results:
++        meta = result.get("metadata")
++        source = meta.get("sourceURL") if isinstance(meta, dict) else None
++        identity = next((u for u in (source, result.get("url")) if u in pending), None)
++        if identity:
++            pending[identity].append({**result, "url": identity})
++    return [pending[url].pop(0) if pending[url] else _result_entry(url, _NO_RESULT_ERROR) for url in urls]
++
++
+ def _validate_extract_urls(urls: list[Any]):
+     """Normalize model-supplied items and block URLs carrying secrets (percent-encoded forms are unquoted
+     and checked too). Returns ``(normalized_urls, normalized_indices, invalid_urls, blocked_json)``;
+@@ -151,21 +198,36 @@ def _backend_failed_whole_batch(results: list[dict]) -> bool:
+     errors = [r.get("error") for r in results]
+     return bool(errors) and all(errors) and not any(is_origin_http_error(e) for e in errors)
+ 
+-
+-async def _fetch_with_rescue(provider, fetch_urls: list[str], format: Optional[str]) -> tuple[list[dict], bool]:
+-    """Call ``provider.extract`` (async or sync-in-thread), with one-shot keyless rescue.
++async def _dispatch_extract(provider, fetch_urls: list[str], format: Optional[str],
++                            *, continuation_token: Optional[str] = None,
++                            content_offset: Optional[int] = None) -> list[dict]:
++    """Call ``provider.extract`` (async or sync-in-thread), with optional one-shot rescue.
+ 
+     Rescue fires on a raised exception — including a dispatch timeout — or when the WHOLE batch
+-    failed (backend outage, not per-page problems): an origin HTTP 4xx/5xx is the page's own answer,
+-    so a batch with one never triggers it. Returns ``(results, rescued)``.
++    failed (backend outage, not per-page problems), unless the provider owns rescue.
++    Rescued batches are never cached.
+     """
+     import inspect
++    from tools.web_result_cache import extract_cache_put, extract_cache_record_final_url
++    from tools.web_auth_policy import is_authenticated_extract_url, provider_requires_authenticated_origin
+     timeout = _extract_timeout_seconds()
++    def protected(url):
++        return is_authenticated_extract_url(url) or provider_requires_authenticated_origin(provider, url)
++    # Composite providers own their route/fallback policy; a second whole-batch ring walk
++    # cannot validate their final per-URL outcome and can turn a shell into a false success.
++    can_rescue = (continuation_token is None and content_offset is None and
++                  not getattr(provider, "owns_extract_rescue", False)
++                  and not any(protected(u) for u in fetch_urls))
+     try:
++        fetch_options: dict[str, Any] = {}
++        if continuation_token is not None:
++            fetch_options["continuation_token"] = continuation_token
++        if content_offset is not None:
++            fetch_options["content_offset"] = content_offset
+         if inspect.iscoroutinefunction(provider.extract):
+-            coro = provider.extract(fetch_urls, format=format)
++            coro = provider.extract(fetch_urls, format=format, **fetch_options)
+         else:  # sync extract() runs in a thread so network I/O never blocks the loop
+-            coro = asyncio.to_thread(provider.extract, fetch_urls, format=format)
++            coro = asyncio.to_thread(provider.extract, fetch_urls, format=format, **fetch_options)
+         if timeout > 0:
+             results = await asyncio.wait_for(coro, timeout=timeout)
+         else:
+@@ -175,17 +237,132 @@ async def _fetch_with_rescue(provider, fetch_urls: list[str], format: Optional[s
+                        provider.name, timeout, len(fetch_urls))
+         failed = [_result_entry(u, f"Extract timed out after {timeout:.0f}s via {provider.name}")
+                   for u in fetch_urls]
+-        if not _rescue_eligible(provider):
+-            return failed, False
+-        return await asyncio.to_thread(_rescue_extract, provider.name, fetch_urls, failed), True
+-    except Exception as exc:
++        if not can_rescue or not _rescue_eligible(provider):
++            return failed
++        return await _gate_final_urls(_guard_redirect_results(await asyncio.to_thread(
++            _rescue_extract, provider.name, fetch_urls, failed), fetch_urls), set(fetch_urls))
++    except Exception as exc:  # candidate for rescue
++        failed = [_result_entry(u, str(exc)) for u in fetch_urls]
++        if not can_rescue:
++            return failed
+         if not _rescue_eligible(provider):
+             raise
+-        failed = [_result_entry(u, str(exc)) for u in fetch_urls]
+-        return await asyncio.to_thread(_rescue_extract, provider.name, fetch_urls, failed), True
+-    if _backend_failed_whole_batch(results) and _rescue_eligible(provider):
+-        return await asyncio.to_thread(_rescue_extract, provider.name, fetch_urls, results), True
+-    return results, False
++        return await _gate_final_urls(_guard_redirect_results(await asyncio.to_thread(
++            _rescue_extract, provider.name, fetch_urls, failed), fetch_urls), set(fetch_urls))
++    # Public→protected redirects cannot be rescued, cached, logged with body,
++    # or spilled. Discard the entire untrusted row before any of those paths.
++    results = await _gate_final_urls(_guard_redirect_results(results, fetch_urls), set(fetch_urls))
++    # Bind authenticated results to the requested origin before either cache or spill sees them.
++    # A browser may report a redirected public URL while sourceURL is the private request;
++    # trusting its final URL here would make the truncate pipeline spill private text.
++    if any(protected(u) for u in fetch_urls):
++        results = _align_extract_results(fetch_urls, results)
++    if getattr(provider, "owns_extract_rescue", False):
++        results = _align_extract_results(fetch_urls, results)
++        for result in results:
++            if result.get("blocked_by_policy"):
++                result["coverage"] = "blocked"
++            elif result.get("partial"):
++                result["coverage"] = "partial"
++            elif result.get("error") or result.get("coverage") not in ("full", "partial", "unverified", "blocked"):
++                result["coverage"] = "unverified"
++    if (_backend_failed_whole_batch(results) and can_rescue
++            and not any(r.get("blocked_by_policy") for r in results) and _rescue_eligible(provider)):
++        return await _gate_final_urls(_guard_redirect_results(await asyncio.to_thread(
++            _rescue_extract, provider.name, fetch_urls, results), fetch_urls), set(fetch_urls))
++
++    # Cache each successful fetch under the REQUESTED url it reports as its own — never by list
++    # position: providers omit failed URLs or return successes out of request order, and a positional
++    # write filed one page's text under another URL's key for the whole TTL. ``metadata.sourceURL``
++    # counts because Keenable/Firecrawl put the requested URL there when ``url`` is the redirect target.
++    # An entry naming no requested URL is served but not cached (a miss re-fetches; a mis-key poisons).
++    requested = set(fetch_urls)
++    for fetched in results:
++        meta = fetched.get("metadata")
++        source = meta.get("sourceURL") if isinstance(meta, dict) else None
++        url = next((u for u in (fetched.get("url"), source) if u in requested), None)
++        if url and protected(url):
++            fetched["protected_origin"] = True
++        _content = fetched.get("raw_content", "") or fetched.get("content", "")
++        coverage = fetched.get("coverage", "unverified" if getattr(provider, "owns_extract_rescue", False) else "full")
++        segment_start, segment_total = fetched.get("content_offset"), fetched.get("content_total_chars")
++        complete_body = (content_offset is None and
++                         (segment_start is None and segment_total is None or
++                          type(segment_start) is int and type(segment_total) is int and
++                          segment_start == 0 and segment_total == len(_content)))
++        if (url and _content and not fetched.get("error") and not fetched.get("partial")
++                and complete_body and not fetched.get("blocked_by_policy") and coverage == "full"
++                and not any(protected(candidate) for candidate in (url, fetched.get("url"), source)
++                            if isinstance(candidate, str))):
++            provenance = {key: fetched[key] for key in ("coverage", "backend_used", "attempted_backends",
++                                                      "fallback_from", "fallback_reason") if key in fetched}
++            stored = extract_cache_put(url, _content, fetched.get("title", ""), format=format,
++                              provider=provider.name, **({"outcome": provenance} if provenance else {}))
++            if stored and fetched.get("url") and fetched["url"] != url:
++                extract_cache_record_final_url(url, fetched["url"], _content, format=format, provider=provider.name)
++    return results
++
++
++async def _extract_safe_urls(provider, safe_urls: list[str], format: Optional[str],
++                             *, continuation_token: Optional[str] = None,
++                             content_offset: Optional[int] = None) -> list[dict]:
++    """Serve cache hits, fetch the rest, and merge back in ``safe_urls`` order.
++
++    The disk cache (tools/web_result_cache.py) sits AFTER the secret-URL gate, SSRF gate, and provider
++    resolution, and is gated per-URL on the website policy — a hit skips only the vendor call, never a
++    control. Policy-blocked URLs are refused outright — never fetched, never served from cache — so the
++    blocklist is a gate on this path like every other control; a cached hit's final URL is re-judged too.
++    Keys include provider and format, so switching either within the TTL never serves the other's content."""
++    from tools.web_result_cache import extract_cache_get
++    from tools.web_auth_policy import is_authenticated_extract_url, provider_requires_authenticated_origin
++    from tools.website_policy import check_website_access as _check_site
++    cached_results, fetch_urls, fetch_positions = {}, [], []
++    for position, url in enumerate(safe_urls):
++        try:
++            _policy_block = _check_site(url)
++        except Exception:
++            _policy_block = None
++        if _policy_block is not None:
++            entry = _result_entry(url, _policy_block.get("message") or "Blocked by website policy")
++            entry["blocked_by_policy"] = {k: _policy_block[k] for k in ("host", "rule", "source")}
++            cached_results[position] = entry
++            continue
++        protected = is_authenticated_extract_url(url) or provider_requires_authenticated_origin(provider, url)
++        hit = extract_cache_get(url, format=format, provider=provider.name,
++                                require_coverage=bool(getattr(provider, "owns_extract_rescue", False))) if _policy_block is None and not protected and not continuation_token and content_offset is None else None
++        if hit is not None and getattr(provider, "owns_extract_rescue", False):
++            # Re-run the composite's current shell classifier on legacy cached
++            # `full` rows. A previous version cached HTTP-200 rate-limit and
++            # link-only pages as full; blindly serving them prevents the new
++            # browser fallback from ever seeing the URL. Never trust a cached
++            # body when the current provider cannot validate it.
++            classifier = getattr(provider, "_needs_browser_fallback", None)
++            if callable(classifier):
++                try:
++                    if classifier(hit):
++                        hit = None
++                except Exception:
++                    hit = None
++        if hit is not None and not await _cached_final_url_allowed(hit, url):
++            hit = None
++        if hit is not None:
++            cached_results[position] = hit
++        else:
++            fetch_urls.append(url)
++            fetch_positions.append(position)
++
++    if not fetch_urls:
++        return [cached_results[i] for i in range(len(safe_urls))]
++    logger.info("Web extract via %s: %d URL(s)", provider.name, len(fetch_urls))
++    if continuation_token is None and content_offset is None:
++        results = await _dispatch_extract(provider, fetch_urls, format)
++    else:
++        results = await _dispatch_extract(provider, fetch_urls, format,
++                                          continuation_token=continuation_token,
++                                          content_offset=content_offset)
++    if not cached_results:
++        return results
++    return _merge_in_order(len(safe_urls), cached_results, fetch_positions, fetch_urls, results)
+ 
+ 
+ async def _final_url_refusal(fetched: dict) -> Optional[dict]:
+@@ -211,6 +388,7 @@ async def _final_url_refusal(fetched: dict) -> Optional[dict]:
+     return None
+ 
+ 
++
+ async def _gate_final_urls(results: list[dict], requested: set[str]) -> list[dict]:
+     """Re-gate every page a provider reports under a URL other than one we asked for (a redirect
+     target, a canonicalised host): the SSRF and website-policy checks only ever saw the requested URL.
+@@ -225,32 +403,6 @@ async def _gate_final_urls(results: list[dict], requested: set[str]) -> list[dic
+     return gated
+ 
+ 
+-async def _dispatch_extract(provider, fetch_urls: list[str], format: Optional[str]) -> list[dict]:
+-    """Fetch *fetch_urls* (with keyless rescue), re-gate redirect targets, then cache the passes.
+-    Rescued batches are never cached."""
+-    from tools.web_result_cache import extract_cache_put, extract_cache_record_final_url
+-    results, rescued = await _fetch_with_rescue(provider, fetch_urls, format)
+-    requested = set(fetch_urls)
+-    results = await _gate_final_urls(results, requested)
+-    if rescued:
+-        return results
+-
+-    # Cache each successful fetch under the REQUESTED url it reports as its own — never by list
+-    # position: providers omit failed URLs or return successes out of request order, and a positional
+-    # write filed one page's text under another URL's key for the whole TTL. ``metadata.sourceURL``
+-    # counts because Keenable/Firecrawl put the requested URL there when ``url`` is the redirect target.
+-    # An entry naming no requested URL is served but not cached (a miss re-fetches; a mis-key poisons).
+-    for fetched in results:
+-        meta = fetched.get("metadata")
+-        source = meta.get("sourceURL") if isinstance(meta, dict) else None
+-        url = next((u for u in (fetched.get("url"), source) if u in requested), None)
+-        _content = fetched.get("raw_content", "") or fetched.get("content", "")
+-        if url and _content and not fetched.get("error"):
+-            stored = extract_cache_put(url, _content, fetched.get("title", ""), format=format, provider=provider.name)
+-            if stored and fetched.get("url") and fetched["url"] != url:
+-                extract_cache_record_final_url(url, fetched["url"], _content, format=format, provider=provider.name)
+-    return results
+-
+ 
+ async def _cached_final_url_allowed(hit: dict, requested: str) -> bool:
+     """Gate a cache hit on the URL its content came from: a redirector cached before its target was
+@@ -267,42 +419,3 @@ async def _cached_final_url_allowed(hit: dict, requested: str) -> bool:
+         logger.warning("Website policy check failed for cached final URL %s", final_url, exc_info=True)
+         return False
+     return await async_is_safe_url(final_url)
+-
+-
+-async def _extract_safe_urls(provider, safe_urls: list[str], format: Optional[str]) -> list[dict]:
+-    """Serve cache hits, fetch the rest, and merge back in ``safe_urls`` order.
+-
+-    The disk cache (tools/web_result_cache.py) sits AFTER the secret-URL gate, SSRF gate, and provider
+-    resolution, and is gated per-URL on the website policy — a hit skips only the vendor call, never a
+-    control. Policy-blocked URLs are refused outright — never fetched, never served from cache — so the
+-    blocklist is a gate on this path like every other control; a cached hit's final URL is re-judged too.
+-    Keys include provider and format, so switching either within the TTL never serves the other's content."""
+-    from tools.web_result_cache import extract_cache_get
+-    from tools.website_policy import check_website_access as _check_site
+-    cached_results, fetch_urls, fetch_positions = {}, [], []
+-    for position, url in enumerate(safe_urls):
+-        try:
+-            _policy_block = _check_site(url)
+-        except Exception:
+-            _policy_block = None
+-        if _policy_block is not None:
+-            entry = _result_entry(url, _policy_block.get("message") or "Blocked by website policy")
+-            entry["blocked_by_policy"] = {k: _policy_block[k] for k in ("host", "rule", "source")}
+-            cached_results[position] = entry
+-            continue
+-        hit = extract_cache_get(url, format=format, provider=provider.name)
+-        if hit is not None and not await _cached_final_url_allowed(hit, url):
+-            hit = None  # a miss: the live fetch re-checks the redirect and refuses with blocked_by_policy
+-        if hit is not None:
+-            cached_results[position] = hit
+-        else:
+-            fetch_urls.append(url)
+-            fetch_positions.append(position)
+-
+-    if not fetch_urls:
+-        return [cached_results[i] for i in range(len(safe_urls))]
+-    logger.info("Web extract via %s: %d URL(s)", provider.name, len(fetch_urls))
+-    results = await _dispatch_extract(provider, fetch_urls, format)
+-    if not cached_results:
+-        return results
+-    return _merge_in_order(len(safe_urls), cached_results, fetch_positions, fetch_urls, results)
+diff --git a/tools/web_tools_rescue.py b/tools/web_tools_rescue.py
+index cd0a5861db47b525731057ac23f55c6ea855d303..54a0821e83a120337df15ea43554ff2704b2f38e 100644
+--- a/tools/web_tools_rescue.py
++++ b/tools/web_tools_rescue.py
+@@ -130,35 +130,46 @@ def _policy_blocked_result(result: dict) -> bool:
+ 
+ 
+ def _rescue_extract(provider_name: str, urls: list, results: list) -> list:
+-    """Rescue a whole-batch extract failure via the ring.
++    """Rescue failed URLs only; never infer identity or completeness from batch position.
+ 
+-    Only genuine failures are re-fetched; policy-blocked entries are preserved verbatim. If the provider
+-    broke url/result order parity, every entry is treated as rescueable and the ring's list replaces the
+-    batch wholesale.
++    A mismatched/missing URL or a policy block retains the original failure. A generic
++    rescue remains unverified even when it claims full coverage or returns nonempty text.
+     """
+     from plugins.web.keyless_mcp import extract_with_failover
+-
+-    parity = len(results) == len(urls)
+-    rescue_idx = [i for i, r in enumerate(results) if not parity or not _policy_blocked_result(r)]
+-    if not rescue_idx:
+-        return results  # every failure is an intentional policy block
+-
+-    rescue_urls = [urls[i] for i in rescue_idx] if parity else list(urls)
+-    errors = (results[i].get("error") for i in rescue_idx if results[i].get("error"))
+-    original_error = next(errors, "extract failed")
++    from tools.web_auth_policy import is_authenticated_extract_url
++
++    original = {}
++    for r in results:
++        if isinstance(r, dict) and r.get("url") in urls:
++            original.setdefault(r["url"], r)
++    missing = {u: {"url": u, "title": "", "content": "", "error": "Extract backend returned no result for this URL",
++                   "coverage": "unverified"} for u in urls}
++    failures = [original.get(u, missing[u]) for u in urls]
++    rescue_urls = [u for u, r in zip(urls, failures)
++                   if not is_authenticated_extract_url(u) and not _policy_blocked_result(r)]
++    if not rescue_urls:
++        return failures
++
++    original_error = next((r.get("error") for r in failures if r.get("error")), "extract failed")
+     logger.warning(
+         "web_extract backend '%s' failed all %d URL(s) (%s); one-shot keyless rescue",
+         provider_name, len(rescue_urls), (original_error or "")[:200],
+     )
+     rescued = extract_with_failover(provider_name, list(rescue_urls))
+-    if rescued and all(r.get("error", "") for r in rescued):
+-        return results  # rescue also failed everywhere: keep original errors
+-    for r in rescued:
+-        meta = None if r.get("error") else r.setdefault("metadata", {})
+-        if isinstance(meta, dict):
+-            meta["rescued_from"] = provider_name
+-            meta["backend_error"] = (original_error or "")[:300]
+-    if parity and len(rescued) == len(rescue_idx):
+-        replacements = dict(zip(rescue_idx, rescued))
+-        return [replacements.get(i, r) for i, r in enumerate(results)]
+-    return rescued
++    by_url = {}
++    for r in rescued or []:
++        if not isinstance(r, dict):
++            continue
++        meta = r.get("metadata")
++        source = meta.get("sourceURL") if isinstance(meta, dict) else None
++        identity = next((u for u in (source, r.get("url")) if u in rescue_urls), None)
++        if identity and identity not in by_url and not r.get("error") and (r.get("raw_content") or r.get("content")):
++            # The generic ring has no page-completeness verifier. Even a claimed "full"
++            # response may be an access shell; do not promote it to verified coverage.
++            coverage = "blocked" if _policy_blocked_result(r) else "partial" if r.get("partial") else "unverified"
++            r = {**r, "url": identity, "coverage": coverage}
++            if not isinstance(r.get("metadata"), dict):
++                r["metadata"] = {}
++            r["metadata"].update(rescued_from=provider_name, backend_error=(original_error or "")[:300])
++            by_url[identity] = r
++    return [by_url.get(u, failure) for u, failure in zip(urls, failures)]
+diff --git a/tools/web_tools_truncate.py b/tools/web_tools_truncate.py
+index 746cda93e444bd95a702eb86222eb3d7a62ee1e2..d0fc4fd6f089274441e9bdc16f984ba7e28a2376 100644
+--- a/tools/web_tools_truncate.py
++++ b/tools/web_tools_truncate.py
+@@ -60,6 +60,9 @@ def _store_full_text(url: str, content: str) -> Optional[str]:
+     """Write the full page to cache/web; absolute path or None (best-effort: the truncated content is still
+     returned). cache/web is mounted read-only into remote backends (credential_files _CACHE_DIRS) so
+     read_file can page the complete text on any backend."""
++    from tools.web_auth_policy import is_authenticated_extract_url
++    if is_authenticated_extract_url(url):
++        return None
+     try:
+         import hashlib
+         from hermes_constants import get_hermes_dir
+@@ -83,7 +86,7 @@ def _store_full_text(url: str, content: str) -> Optional[str]:
+         return None
+ 
+ 
+-def _truncate_with_footer(content: str, url: str, char_limit: int) -> tuple[str, bool]:
++def _truncate_with_footer(content: str, url: str, char_limit: int, *, protected_origin: bool = False) -> tuple[str, bool]:
+     """Return (model_text, was_truncated). Pages over ``char_limit`` become a ~75% head / ~25% tail window cut
+     on line boundaries, plus a footer saying how much is shown, where the full text is stored, and the
+     read_file call that pages the omitted middle. Deterministic."""
+@@ -98,7 +101,9 @@ def _truncate_with_footer(content: str, url: str, char_limit: int) -> tuple[str,
+     if 0 <= (nl := tail.find("\n")) < tail_budget * 0.5:
+         tail = tail[nl + 1:]
+ 
+-    stored_path = _store_full_text(url, content)
++    from tools.web_auth_policy import is_authenticated_extract_url
++    authenticated = protected_origin or is_authenticated_extract_url(url)
++    stored_path = None if authenticated else _store_full_text(url, content)
+     if stored_path:
+         # The footer is read by the AGENT, whose read_file runs inside the active backend: render the
+         # path where docker/modal/ssh/... see the mounted cache, not the host path (#72389, #81984).
+@@ -118,6 +123,8 @@ def _truncate_with_footer(content: str, url: str, char_limit: int) -> tuple[str,
+             f"offset={middle_start_line} limit=200  (the file is the complete page; "
+             f"raise/lower offset to page through it).",
+         ]
++    elif authenticated:
++        footer_lines.append("Full text not stored for this authenticated origin; use the signed-in browser for more.")
+     else:
+         footer_lines.append(
+             "Full text could not be stored; re-run web_extract on a more "
+@@ -150,10 +157,23 @@ def _binary_payload_kind(text: str) -> str:
+     return ""
+ 
+ 
+-def _truncate_results(results: list[dict], char_limit: int, debug_call_data: dict) -> None:
++def _truncate_results(results: list[dict], char_limit: int, debug_call_data: dict,
++                      *, content_offset: Optional[int] = None,
++                      expected_snapshot: Optional[str] = None) -> None:
+     """In place: replace each successful entry's content with its base64-cleaned, budgeted text;
+     per-page truncation metrics go into ``debug_call_data``."""
++    from tools.web_tools_extract import _block_protected_redirect
++    from tools.web_auth_policy import is_authenticated_extract_url
+     for result in results:
++        # Defense for cached/direct caller rows as well as the dispatch gate.
++        meta = result.get("metadata")
++        source = meta.get("sourceURL") if isinstance(meta, dict) else None
++        url = result.get("url", "")
++        requested = source if isinstance(source, str) and not is_authenticated_extract_url(source) else url
++        blocked = _block_protected_redirect(result, requested)
++        if blocked is not result:
++            result.clear()
++            result.update(blocked)
+         url = result.get("url", "")
+         raw_content = result.get("raw_content", "") or result.get("content", "")
+         if result.get("error"):
+@@ -174,7 +194,70 @@ def _truncate_results(results: list[dict], char_limit: int, debug_call_data: dic
+             logger.info("%s (binary payload: %s, %d chars dropped)", url, binary_kind, len(raw_content))
+             continue
+         clean = convert_base64_images_to_links(raw_content)
+-        model_text, truncated = _truncate_with_footer(clean, url, char_limit)
++        snapshot = result.get("content_snapshot")
++        if expected_snapshot is not None and snapshot != expected_snapshot:
++            result["content"] = result["raw_content"] = ""
++            result["error"] = "Browser text changed between segments; restart at content_offset=0"
++            for field in ("content_snapshot", "content_offset", "content_total_chars", "next_content_offset"):
++                result.pop(field, None)
++            continue
++        from urllib.parse import urlsplit
++        parsed = urlsplit(url)
++        reddit_thread = (parsed.scheme == "https" and parsed.hostname in {"reddit.com", "www.reddit.com"}
++                         and "/comments/" in parsed.path.lower())
++        x_post = (parsed.scheme == "https" and parsed.hostname in
++                  {"x.com", "www.x.com", "twitter.com", "www.twitter.com"} and
++                  not parsed.query and re.fullmatch(r"/[^/]+/status/\d+/?", parsed.path, re.IGNORECASE))
++        if (len(raw_content) > char_limit and result.get("backend_used") == "local-browser" and
++                (result.get("protected_origin") is True or is_authenticated_extract_url(url) or x_post) and
++                snapshot is None and "content_offset" not in result and "content_total_chars" not in result):
++            # The worker can return an entire 15k–40k protected document without
++            # segment metadata. Keep its middle in memory instead of head/tail
++            # trimming it with no path to the missing bytes. The same rule keeps
++            # short public X discussions out of the shared full-text directory.
++            import hashlib
++            snapshot = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
++            result.update(content_snapshot=snapshot, content_offset=0,
++                          content_total_chars=len(raw_content))
++        # Neither signed-in Reddit nor dynamic X discussion text can be spilled
++        # to a shared file. Return contiguous chunks with an explicit offset.
++        segmented_browser = (result.get("backend_used") == "local-browser" and
++                             type(result.get("content_offset")) is int and
++                             type(result.get("content_total_chars")) is int and
++                             isinstance(snapshot, str) and re.fullmatch(r"[0-9a-f]{64}", snapshot))
++        if (segmented_browser or
++                ((reddit_thread or (x_post and result.get("backend_used") == "local-browser")) and
++                 (result.get("protected_origin") is True or is_authenticated_extract_url(url)))):
++            segment_start = result.get("content_offset", 0)
++            total = result.get("content_total_chars", len(raw_content))
++            if (type(segment_start) is not int or type(total) is not int or segment_start < 0 or
++                    total < segment_start + len(raw_content)):
++                result["content"] = ""
++                result["error"] = "Invalid protected browser text segment metadata"
++                continue
++            offset = content_offset or 0
++            budget = min(char_limit if char_limit != DEFAULT_EXTRACT_CHAR_LIMIT else 90000,
++                         max(2000, 90000 // max(1, len(results))))
++            if offset < segment_start or offset >= segment_start + len(raw_content):
++                result["content"] = ""
++                result["error"] = "Requested protected browser content_offset is outside the returned segment"
++                continue
++            end = min(total, segment_start + len(raw_content), offset + budget)
++            model_text = convert_base64_images_to_links(raw_content[offset - segment_start:end - segment_start])
++            result["content_offset"] = offset
++            result["content_total_chars"] = total
++            if end < total:
++                result["next_content_offset"] = end
++                model_text += (f"\n\n[Hermes: protected browser text chunk {offset:,}–{end:,} of {total:,}; "
++                               f"call web_extract with the same URL and content_offset={end} for the next chunk. "
++                               "This content is never saved to disk.]")
++                debug_call_data["pages_truncated"] += 1
++                debug_call_data["truncation_metrics"].append(
++                    {"url": url, "original_size": len(clean), "sent_size": len(model_text)})
++            result["content"] = model_text
++            continue
++        model_text, truncated = _truncate_with_footer(clean, url, char_limit,
++                                                      protected_origin=result.get("protected_origin") is True)
+         result["content"] = model_text
+         if truncated:
+             debug_call_data["pages_truncated"] += 1
+@@ -186,12 +269,99 @@ def _truncate_results(results: list[dict], char_limit: int, debug_call_data: dic
+             logger.info("%s (%d chars, whole)", url, len(clean))
+ 
+ 
++def _bounded_route_fields(result: dict) -> dict:
++    """Expose small, non-secret extraction provenance for per-URL route diagnosis."""
++    from tools.web_auth_policy import is_authenticated_extract_url
++
++    fields = {}
++    if result.get("protected_origin") is True or is_authenticated_extract_url(str(result.get("url") or "")):
++        metadata = result.get("metadata")
++        if result.get("error"):
++            fields["auth_state"] = "unverified"
++        elif result.get("fallback_reason") == "authenticated_session_failed_anonymous_fallback":
++            fields["auth_state"] = "anonymous_fallback"
++        elif (result.get("backend_used") in {"local-browser", "regional-browser"}
++              and isinstance(metadata, dict) and metadata.get("authenticated") is True):
++            fields["auth_state"] = "verified_session"
++        else:
++            fields["auth_state"] = "unverified"
++    for key in ("backend_used", "fallback_from", "fallback_reason"):
++        value = result.get(key)
++        if isinstance(value, str) and value:
++            fields[key] = value[:128 if key == "fallback_reason" else 64]
++    # A Reuters syndication recovery keeps the original request identity. Only
++    # expose the separately attested, public source URL for attribution; never
++    # emit arbitrary provider metadata or credential-bearing redirect URLs.
++    metadata = result.get("metadata")
++    requested = result.get("url")
++    if (result.get("backend_used") == "syndication" and not result.get("error")
++            and result.get("partial") is True and isinstance(metadata, dict)
++            and metadata.get("attribution") == "Reuters"
++            and metadata.get("original_url") == requested
++            and metadata.get("sourceURL") == requested):
++        from urllib.parse import urlparse
++        candidate = metadata.get("syndicated_url")
++        if isinstance(candidate, str) and len(candidate) <= 2048:
++            parsed = urlparse(candidate)
++            if (parsed.scheme == "https" and parsed.hostname in
++                    {"channelnewsasia.com", "www.channelnewsasia.com"}
++                    and parsed.netloc == parsed.hostname and parsed.path.startswith("/business/")
++                    and not parsed.query and not parsed.fragment):
++                fields["source_url"] = candidate
++    attempted = result.get("attempted_backends")
++    if isinstance(attempted, list):
++        names = [name[:64] for name in attempted[:5] if isinstance(name, str) and name]
++        if names:
++            fields["attempted_backends"] = names
++    # A browser worker can transfer a public page in bounded contiguous pieces.
++    # Expose its continuation as a structured link, but never relay an untrusted
++    # cross-origin link, an authenticated URL, or inconsistent offset metadata.
++    url = result.get("url")
++    if (result.get("backend_used") == "local-browser" and result.get("partial") is True and
++            not result.get("error") and result.get("protected_origin") is not True and
++            isinstance(url, str) and not is_authenticated_extract_url(url)):
++        from urllib.parse import urldefrag
++        from utils.url_safety import sensitive_query_param_name
++        next_url = result.get("next_text_url")
++        offset, total = result.get("text_offset"), result.get("text_total")
++        base, _ = urldefrag(url)
++        matched = (re.fullmatch(re.escape(base) + r"#hermes-extract-offset=([0-9]{1,8})", next_url)
++                   if isinstance(next_url, str) and len(next_url) <= 2048 else None)
++        next_offset = int(matched.group(1)) if matched else None
++        if (next_offset is not None and type(offset) is int and type(total) is int and
++                0 <= offset < next_offset <= total <= 2_000_000):
++            if sensitive_query_param_name(url) is None:
++                fields.update({"text_offset": offset, "text_total": total,
++                               "next_text_url": next_url})
++    return fields
++
++
+ def _trim_results(results: list[dict]) -> list[dict]:
+-    """Keep only url/title/content/error per entry (+ blocked_by_policy when present)."""
++    """Keep readable pages, partial-content signals, and bounded route provenance."""
+     return [
+         {
+             "url": r.get("url", ""), "title": r.get("title", ""), "content": r.get("content", ""),
+             "error": r.get("error"),
++            **_bounded_route_fields(r),
++            **({"error_code": r["error_code"]} if r.get("error") and
++               isinstance(r.get("error_code"), str) and
++               re.fullmatch(r"[a-z][a-z0-9_]{0,63}", r["error_code"]) else {}),
++            **({"content_snapshot": r["content_snapshot"]} if
++               isinstance(r.get("content_snapshot"), str) and
++               re.fullmatch(r"[0-9a-f]{64}", r["content_snapshot"]) and
++               type(r.get("content_offset")) is int and
++               type(r.get("content_total_chars")) is int else {}),
++            **({"content_offset": r["content_offset"], "content_total_chars": r["content_total_chars"]}
++               if type(r.get("content_offset")) is int and type(r.get("content_total_chars")) is int else {}),
++            **({"next_content_offset": r["next_content_offset"]}
++               if type(r.get("next_content_offset")) is int else {}),
++            **({"coverage": r["coverage"]} if r.get("coverage") in ("full", "partial", "unverified", "blocked") else {}),
++            **({"partial": True} if r.get("partial") else {}),
++            **({"reddit_continuation_token": r["reddit_continuation_token"]}
++               if r.get("partial") and isinstance(r.get("reddit_continuation_token"), str) and
++               re.fullmatch(r"[A-Za-z0-9_-]{32,64}", r["reddit_continuation_token"]) else {}),
++            **({"remaining_more_replies": r["remaining_more_replies"]}
++               if r.get("partial") and isinstance(r.get("remaining_more_replies"), int) else {}),
+             **({"blocked_by_policy": r["blocked_by_policy"]} if "blocked_by_policy" in r else {}),
+         }
+         for r in results
+diff --git a/utils/url_safety.py b/utils/url_safety.py
+index ce6f0b5cf821fc7b492117dce1098c04ad8183c2..4f24dfd7ace89a58f17ae14876daa9fa23459f82 100644
+--- a/utils/url_safety.py
++++ b/utils/url_safety.py
+@@ -796,3 +796,30 @@ def redirect_target_from_response(response: Any) -> Optional[str]:
+         return urljoin(str(getattr(response, "url", "")), str(location))
+     next_request = getattr(response, "next_request", None)
+     return str(next_request.url) if next_request else None
++
++
++from urllib.parse import parse_qsl, unquote, urlsplit
++# Unambiguously credential-bearing query param names. Deliberately narrow: bare
++# English words that double as page facets (``code``, ``key``, ``auth``,
++# ``session``, ``sig``) are EXCLUDED so ordinary browsing is not blocked.
++_SENSITIVE_QUERY_PARAM_NAMES = frozenset({
++    "access_token", "api_key", "apikey", "auth_token", "authorization", "awsaccesskeyid",
++    "client_secret", "credential", "credentials", "jwt", "password", "passwd", "secret",
++    "session_id", "signature", "token", "x_amz_security_token", "x_amz_signature",
++    "x-amz-security-token", "x-amz-signature"})
++
++
++def sensitive_query_param_name(url: str) -> Optional[str]:
++    """First credential-named query parameter in ``url`` (with a value), if any. Checked before
++    handing URLs to third-party fetch/browser backends: catches opaque magic links, OAuth codes,
++    signed-URL signatures and custom ``?token=...`` values that prefix-based redaction misses."""
++    if not isinstance(url, str) or "?" not in url:
++        return None
++    try:
++        parsed = urlsplit(url.strip())
++    except ValueError:
++        return None
++    if parsed.scheme.lower() not in _HTTP_SCHEMES or not parsed.query:
++        return None
++    return next((key for key, value in parse_qsl(parsed.query, keep_blank_values=True)
++                 if value and unquote(key).lower() in _SENSITIVE_QUERY_PARAM_NAMES), None)

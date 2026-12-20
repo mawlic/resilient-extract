@@ -109,7 +109,7 @@ class HumanActionOutbox:
     def due(self, limit: int = 8) -> list[dict]:
         with closing(self._connect()) as db:
             rows = db.execute("""SELECT site,kind,generation,url,status,task_id,message_id,attempts
-                               FROM issues WHERE status!='sent' ORDER BY updated_at LIMIT ?""",
+                               FROM issues WHERE status!='sent' AND kind!='auth_unavailable' ORDER BY updated_at LIMIT ?""",
                               (max(1, min(limit, 20)),)).fetchall()
         keys = ("site", "kind", "generation", "url", "status", "task_id", "message_id", "attempts")
         return [dict(zip(keys, row)) for row in rows]

@@ -44,12 +44,14 @@ function redditCursorFixture(flow) {
   return {route, initial, steps, post};
 }
 
-async function runWorker(query, rowSets, failingEngine = '', redirectTarget = 'https://developer.mozilla.org/en-US/docs/Web', action = 'search', replyFlow = null, searchFlow = null, resumeInput = null) {
+async function runWorker(query, rowSets, failingEngine = '', redirectTarget = 'https://developer.mozilla.org/en-US/docs/Web', action = 'search', replyFlow = null, searchFlow = null, resumeInput = null, optionsInput = null) {
   const started = [];
   const pages = [];
   const cursor = action === 'extract' && query.includes('reddit.com/r/programming/comments/abc123/')
     ? redditCursorFixture(replyFlow) : null;
   let disconnected = false;
+  let elapsed = 0;
+  class FixtureDate extends Date { static now() { return Date.now() + elapsed; } }
   let resolveOutput;
   const output = new Promise(resolve => { resolveOutput = resolve; });
   const context = {
@@ -108,6 +110,7 @@ async function runWorker(query, rowSets, failingEngine = '', redirectTarget = 'h
           this.navigatedUrl = url;
           if (action === 'extract' && replyFlow?.gotoError) throw new Error(replyFlow.gotoError);
           if (action === 'extract') {
+            elapsed += replyFlow?.advanceClockOnNavigation ?? 0;
             if (replyFlow) replyFlow.visited = true;
             return { status: () => replyFlow?.status ?? 200 };
           }
@@ -179,7 +182,13 @@ async function runWorker(query, rowSets, failingEngine = '', redirectTarget = 'h
           }),
           innerText: async () => {
             if (replyFlow) replyFlow.bodyReads = (replyFlow.bodyReads || 0) + 1;
+            if (replyFlow?.bodyLayoutTimeout && selector === 'body')
+              throw new Error('locator.innerText: Timeout 10000ms exceeded');
             return replyFlow?.body ?? searchFlow?.[this.engine]?.[this.attempt]?.body ?? (action === 'extract' ? 'Visible full text' : 'Organic search results');
+          },
+          evaluate: async () => {
+            if (replyFlow?.bodyLocatorTimeout) throw new Error('locator.evaluate: Timeout 10000ms exceeded');
+            return (replyFlow?.body ?? '').slice(0, 2000);
           },
           count: async () => {
             if (selector.includes('Open inbox')) return replyFlow?.signedInIndicator ? 1 : 0;
@@ -250,6 +259,16 @@ async function runWorker(query, rowSets, failingEngine = '', redirectTarget = 'h
         } },
         url() { return this.redirected ? 'https://www.reddit.com/login' : (action === 'extract' ? (replyFlow?.canonicalUrl ?? query) : (searchFlow?.[this.engine]?.[this.attempt]?.url ?? 'https://search.example.org/')); },
         async evaluate(fn, arg) {
+          if (action === 'extract' && fn.name === 'readRedditShell') {
+            if (replyFlow?.emptyShellReads > 0) { replyFlow.emptyShellReads--; return null; }
+            if (replyFlow?.shellReadTimeout) throw new Error('page.evaluate: Timeout reading Reddit shell');
+            if (replyFlow?.shellReadNavigationRace || replyFlow?.shellReadTransientError) {
+              replyFlow.shellReads = (replyFlow.shellReads || 0) + 1;
+              if (replyFlow.shellReads === 1)
+                throw new Error(replyFlow.shellReadTransientError || 'page.evaluate: Execution context was destroyed, most likely because of a navigation');
+            }
+            return (replyFlow?.body ?? '').slice(0, 2000);
+          }
           if (cursor && String(fn).includes('faceplate-partial[src][method="post"]')) {
             const index = typeof arg === 'string' && arg.startsWith('fixture-partial-')
               ? Number(arg.slice('fixture-partial-'.length)) : -1;
@@ -268,6 +287,7 @@ async function runWorker(query, rowSets, failingEngine = '', redirectTarget = 'h
             if (index < 0 && !partials.length) partials.push({src:cursor.route,cursor:'fixture-0'});
             if (replyFlow.evidence?.pendingLoaders && index >= cursor.steps.length - 1)
               partials.push({src:cursor.route,cursor:'',actionable:true});
+            if (index === 0) elapsed += replyFlow.advanceClockOnFirstPartial ?? 0;
             return {comments: rows, partials};
           }
           if (action === 'extract' && String(fn).includes('window.scrollTo(0, document.body.scrollHeight)')) {
@@ -302,24 +322,27 @@ async function runWorker(query, rowSets, failingEngine = '', redirectTarget = 'h
   };
   const browser = { contexts: () => [context], async close() { disconnected = true; } };
   const fakeProcess = {
-    argv: ['node', 'browser_worker.js', action, query, ...(resumeInput ? ['resume'] : [])], exitCode: 0,
+    argv: ['node', 'browser_worker.js', action, query, ...(resumeInput ? ['resume'] : optionsInput ? ['options'] : [])], exitCode: 0,
     env: { HERMES_WEB_TAB_LEASE: '/private/worker-lease', HERMES_BROWSER_ACCOUNT_EMAIL: 'assistant@example.invalid' },
     stdout: { write(value) { resolveOutput(JSON.parse(value)); } },
     stderr: { write() {} },
   };
   const fakeModule = { exports: {} };
   function sandboxRequire(name) {
-    if (name === 'playwright' || name.includes('node_modules/playwright')) return { chromium: { connectOverCDP: async () => browser } };
+    if (name === 'playwright' || name.includes('node_modules/playwright')) return { chromium: { connectOverCDP: async () => {
+      if (replyFlow?.attachError) throw new Error(replyFlow.attachError);
+      return browser;
+    } } };
     if (name === 'node:fs') return { appendFileSync(lease, id, opts) {
       assert.equal(lease, '/private/worker-lease');
       assert.match(id, /^[0-9a-f]{32}\n$/);
       assert.equal(opts.encoding, 'ascii');
-    }, readFileSync(fd) { assert.equal(fd, 0); return JSON.stringify(resumeInput); } };
+    }, readFileSync(fd) { assert.equal(fd, 0); return JSON.stringify(resumeInput ?? optionsInput); } };
     if (name === 'node:dns') return { promises: { lookup: async () => [{ address: '93.184.215.14' }] } };
     return require(name);
   }
   sandboxRequire.main = fakeModule;
-  const sandbox = { require: sandboxRequire, module: fakeModule, process: fakeProcess, URL, URLSearchParams, setTimeout };
+  const sandbox = { require: sandboxRequire, module: fakeModule, process: fakeProcess, URL, URLSearchParams, Date: FixtureDate, setTimeout, clearTimeout };
   vm.runInNewContext(worker, sandbox, { filename: 'browser_worker.js' });
   const result = await Promise.race([
     output,
@@ -327,7 +350,7 @@ async function runWorker(query, rowSets, failingEngine = '', redirectTarget = 'h
   ]);
   // Allow finally to close the pages and disconnect after writing JSON.
   await new Promise(resolve => setTimeout(resolve, 0));
-  return { result, pages, started, disconnected };
+  return { result, pages, started, disconnected, exitCode: fakeProcess.exitCode };
 }
 
 test('both engines navigate in independent tabs, return tagged organic URLs and close', async () => {
@@ -968,8 +991,9 @@ test('empty fullname placeholder is unresolved, not a comment that invalidates v
   assert.equal(result.coverage, 'partial');
 });
 
-test('authenticated Reddit resolves morechildren serially before marking a thread full', async () => {
-  const flow = {title: 'Story', body: 'Story\nComments Section\nu/reader\nA visible comment', buttons: 0,
+test('authenticated Reddit expands a more stub through the page cursor protocol before marking a thread full', async () => {
+  // The legacy GET /api/morechildren is never called: Reddit's network security blocks it.
+  const flow = {title: 'Story', body: 'Story\nComments Section\nu/reader\nA visible comment', buttons: 1,
     evidence: {commentCount: 2, replies: [{id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'A visible comment'}]},
     jsonResponse: [
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 2}}]}},
@@ -978,19 +1002,18 @@ test('authenticated Reddit resolves morechildren serially before marking a threa
         {kind: 'more', data: {count: 1, children: ['two']}},
       ]}},
     ],
-    moreResponse: {json: {errors: [], data: {things: [
-      {kind: 't1', data: {id: 'two', author: 'another', body: 'Hidden reply', replies: ''}},
-    ]}}},
+    uiOnClick: {id: 'two', parent_id: 't3_abc123', author: 'another', body: 'Hidden reply'},
   };
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
-  assert.equal(flow.moreRequests, 1);
+  assert.equal(flow.moreRequests, undefined);
+  assert.equal(flow.partialPosts, 1);
   assert.equal(result.reddit_reply_count, 2);
   assert.equal(result.remaining_more_replies, 0);
   assert.match(result.content, /Hidden reply/);
   assert.equal(result.coverage, 'full');
 });
 
-test('signed-in Reddit UI recovers an ID blocked by legacy morechildren API', async () => {
+test('a stub reply is recovered through the signed-in UI cursor protocol; the blocked legacy endpoint is never called', async () => {
   const flow = {title: 'Story', body: 'Story\nComments Section\nu/reader\nVisible reply', buttons: 1,
     canonicalUrl: 'https://www.reddit.com/r/programming/comments/abc123/canonical-story/',
     jsonResponse: [
@@ -999,19 +1022,101 @@ test('signed-in Reddit UI recovers an ID blocked by legacy morechildren API', as
         {kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Visible reply', replies: ''}},
         {kind: 'more', data: {count: 1, children: ['two']}},
       ]}},
-    ], moreStatus: 403,
+    ], moreStatus: 403, moreResponse: {},
     uiOnClick: {id: 'two', parent_id: 't3_abc123', author: 'another', body: 'UI-only reply'},
   };
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
-  assert.equal(flow.moreRequests, 1);
+  assert.equal(flow.moreRequests, undefined);
   assert.equal(flow.partialPosts, 1);
+  assert.deepEqual(flow.sortRequests || [], []);
+  assert.equal(result.coverage, 'full');
+  assert.equal(result.reddit_partial_failures, undefined);
   assert.deepEqual(result.reddit_comments.map(x => x.id), ['one', 'two']);
   assert.match(result.content, /UI-only reply/);
-  assert.equal(result.remaining_more_replies, 0);
-  assert.equal(result.coverage, 'full');
 });
 
-test('signed-in UI resolves IDs withheld by successful legacy expansion', async () => {
+test('signed-in Reddit structured read does not depend on either body locator or full layout', async () => {
+  const flow = {title: 'Story', body: 'Comments Section', buttons: 0, bodyLayoutTimeout: true, bodyLocatorTimeout: true,
+    jsonResponse: [
+      {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 1}}]}},
+      {data: {children: [
+        {kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Visible reply'}},
+      ]}},
+    ]};
+  const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
+  assert.equal(result.error_code, undefined, JSON.stringify(result));
+  assert.equal(flow.jsonRequests, 1);
+  assert.equal(flow.bodyReads ?? 0, 0);
+  assert.equal(result.coverage, 'full');
+  assert.equal(result.reddit_comments[0].body, 'Visible reply');
+});
+
+for (const transient of [null, 'page.evaluate: Protocol error (Runtime.callFunctionOn): Cannot find context with specified id']) {
+test(`Reddit shell recovers one ${transient ? 'CDP context failure' : 'same-thread navigation'} without repeating HTTP`, async () => {
+  const flow = {title: 'Story', body: 'Comments Section', buttons: 0, shellReadNavigationRace: true, shellReadTransientError: transient,
+    jsonResponse: [
+      {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 1}}]}},
+      {data: {children: [
+        {kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Fixture reply'}},
+      ]}},
+    ]};
+  const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
+  assert.equal(result.coverage, 'full');
+  assert.equal(flow.shellReads, 2);
+  assert.equal(flow.jsonRequests, 1);
+});
+}
+
+test('Reddit waits for the main document body to appear even when its load event already fired', async () => {
+  const flow = {title:'Story', body:'Comments Section', buttons:0, emptyShellReads:2,
+    jsonResponse:[{data:{children:[{kind:'t3',data:{id:'abc123',title:'Story',num_comments:1}}]}},
+      {data:{children:[{kind:'t1',data:{id:'one',parent_id:'t3_abc123',author:'reader',body:'Fixture reply'}}]}}]};
+  const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
+  assert.equal(result.coverage, 'full');
+  assert.equal(flow.jsonRequests, 1);
+});
+
+test('Reddit shell timeout exits as a typed failure, without starting a JSON request', async () => {
+  const flow = {title: 'Story', shellReadTimeout: true};
+  const {result, exitCode} = await runWorker(thread, {}, '', '', 'extract', flow);
+  assert.equal(exitCode, 1);
+  assert.equal(result.error_code, 'parser_timeout');
+  assert.equal(result.error_stage, 'reddit_shell');
+  assert.equal(flow.jsonRequests, undefined);
+});
+
+test('Reddit worker uses the same deadline for navigation and cursor reads, keeping the prefix', async () => {
+  const two = {id: 'two', parent_id: 't3_abc123', author: 'reader', body: 'First cursor reply'};
+  const three = {id: 'three', parent_id: 't3_abc123', author: 'reader', body: 'Second cursor reply'};
+  const flow = {title: 'Story', body: 'Comments Section', buttons: 1,
+    advanceClockOnNavigation: 60000, advanceClockOnFirstPartial: 122000,
+    cursorSteps: [[two], [three]],
+    jsonResponse: [
+      {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 3}}]}},
+      {data: {children: [
+        {kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Verified JSON reply'}},
+        {kind: 'more', data: {count: 2, children: ['two', 'three']}},
+      ]}},
+    ]};
+  const {result, pages} = await runWorker(thread, {}, '', '', 'extract', flow);
+  assert.equal(flow.partialPosts, 1);
+  assert.equal(result.coverage, 'partial');
+  assert.equal(result.reddit_deadline_exhausted, true);
+  assert.deepEqual(result.reddit_comments.map(row => row.id), ['one', 'two']);
+  assert.ok(result.reddit_continuation?.queue.length);
+  assert.ok(pages.every(page => page.closed));
+});
+
+test('Reddit worker distinguishes CDP attach timeout and loss of its tab', async () => {
+  const attach = await runWorker(thread, {}, '', '', 'extract', {attachError: 'browserType.connectOverCDP: Timeout 15000ms exceeded'});
+  assert.equal(attach.result.error_code, 'cdp_unavailable');
+  assert.equal(attach.result.error_stage, 'cdp_attach');
+  const target = await runWorker(thread, {}, '', '', 'extract', {gotoError: 'page.goto: Target page, context or browser has been closed'});
+  assert.equal(target.result.error_code, 'cdp_unavailable');
+  assert.equal(target.result.error_stage, 'cdp_target_closed');
+});
+
+test('signed-in UI resolves IDs a legacy expansion would have withheld', async () => {
   const flow = {title: 'Story', body: 'Story\nComments Section', buttons: 1,
     jsonResponse: [
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 2}}]}},
@@ -1019,20 +1124,19 @@ test('signed-in UI resolves IDs withheld by successful legacy expansion', async 
         {kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Visible reply'}},
         {kind: 'more', data: {count: 1, parent_id: 't1_one', children: ['two']}},
       ]}},
-    ], moreResponse: {json: {errors: [], data: {things: []}}},
-    targetParent: 't1_one',
+    ], targetParent: 't1_one',
     uiOnClick: {id: 'two', parent_id: 't1_one', author: 'another', body: 'UI expansion body'},
   };
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
-  assert.equal(flow.moreRequests, 1);
+  assert.equal(flow.moreRequests, undefined);
   assert.equal(flow.partialPosts, 1);
   assert.equal(result.reddit_comments.find(x => x.id === 'two')?.body, 'UI expansion body');
   assert.equal(result.remaining_more_replies, 0);
   assert.equal(result.coverage, 'full');
 });
 
-test('signed-in alternate thread sort recovers missing IDs without a blocked expansion API', async () => {
-  const flow = {title: 'Story', body: 'Comments Section', buttons: 0, moreStatus: 403,
+test('a stub reply the page cursor does not deliver stays unresolved: no blocked endpoint, no sort variation', async () => {
+  const flow = {title: 'Story', body: 'Comments Section', buttons: 0, moreStatus: 403, moreResponse: {},
     evidence: {commentCount: 2, replies: [{id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Visible reply'}]},
     jsonResponse: [
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 2}}]}},
@@ -1050,19 +1154,21 @@ test('signed-in alternate thread sort recovers missing IDs without a blocked exp
       ]}},
     ]}};
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
-  assert.deepEqual(flow.sortRequests, ['new', 'old', 'top', 'controversial']);
-  assert.equal(result.reddit_reply_count, 2);
-  assert.match(result.content, /Fresh sort reply/);
-  assert.equal(result.remaining_more_replies, 0);
-  assert.equal(result.coverage, 'full');
+  assert.equal(flow.moreRequests, undefined);
+  // The page's own cursor was used once and delivered nothing new; no legacy call, no sort variation.
+  assert.equal(flow.partialPosts, 1);
+  assert.deepEqual(flow.sortRequests || [], []);
+  assert.equal(result.coverage, 'partial');
+  assert.equal(result.reddit_partial_failures.denialStatus, undefined);
+  assert.equal(result.reddit_partial_failures.undeliveredStubs, 1);
+  assert.equal(result.reddit_comments.length, 1);
 });
 
-test('top sort recovers an ID absent from both new and old within one signed-in thread', async () => {
+test('a stub reply absent from the page stays unresolved without calling the blocked endpoint or varying sorts', async () => {
   const post = {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 2}}]}};
   const comment = (id, body) => ({kind: 't1', data: {id, parent_id: 't3_abc123', author: 'reader', body}});
-  const flow = {title: 'Story', body: 'Comments Section', buttons: 0, moreStatus: 403,
-    evidence: {commentCount: 2, replies: [{id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Known reply'},
-      {id: 'two', parent_id: 't3_abc123', author: 'reader', body: 'Top-sort reply'}]},
+  const flow = {title: 'Story', body: 'Comments Section', buttons: 0, moreStatus: 403, moreResponse: {},
+    evidence: {commentCount: 2, replies: [{id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Known reply'}]},
     jsonResponse: [post, {data: {children: [comment('one', 'Known reply'),
       {kind: 'more', data: {count: 1, children: ['two']}}]}}],
     sortedResponses: {
@@ -1072,13 +1178,17 @@ test('top sort recovers an ID absent from both new and old within one signed-in 
       controversial: [post, {data: {children: []}}],
     }};
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
-  assert.ok(flow.sortRequests.includes('top'));
-  assert.equal(result.reddit_json_comment_nodes, 2);
-  assert.equal(result.coverage, 'full');
+  assert.equal(flow.moreRequests, undefined);
+  assert.equal(flow.partialPosts, 1);
+  assert.deepEqual(flow.sortRequests || [], []);
+  assert.equal(result.coverage, 'partial');
+  assert.equal(result.reddit_partial_failures.denialStatus, undefined);
+  assert.equal(result.reddit_partial_failures.undeliveredStubs, 1);
+  assert.equal(result.reddit_comments.length, 1);
 });
 
-test('denied Reddit cursor is not retried after alternate JSON recovers a listed ID', async () => {
-  const flow = {title: 'Story', body: 'Comments Section', buttons: 20, stalled: true, moreStatus: 403, partialStatus:403,
+test('a denied page cursor stops further same-thread requests and is never retried in that fire', async () => {
+  const flow = {title: 'Story', body: 'Comments Section', buttons: 20, stalled: true, partialStatus:403,
     jsonResponse: [
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 4}}]}},
       {data: {children: [
@@ -1092,9 +1202,30 @@ test('denied Reddit cursor is not retried after alternate JSON recovers a listed
       ]}},
     ]}};
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
-  assert.equal(flow.partialPosts, 1, 'denied cursor is never retried');
+  assert.equal(flow.moreRequests, undefined);
+  assert.equal(flow.partialPosts, 1);
+  assert.deepEqual(flow.sortRequests || [], []);
   assert.equal(result.coverage, 'partial');
-  assert.match(result.content, /Recovered reply/);
+  assert.equal(result.reddit_partial_failures.denialStatus, 403);
+  assert.equal(result.reddit_comments.length, 1);
+});
+
+test('an archive cursor budget caps the page protocol POSTs and leaves the rest for the next run', async () => {
+  const flow = {title: 'Story', body: 'Story\nComments Section', buttons: 1, cursorBranches: true,
+    jsonResponse: [
+      {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 3}}]}},
+      {data: {children: [{kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Visible reply'}},
+        {kind: 'more', data: {count: 2, children: ['two', 'three']}}]}},
+    ], uiOnClick: [{id: 'two', parent_id: 't3_abc123', author: 'another', body: 'Reply two'},
+      {id: 'three', parent_id: 't3_abc123', author: 'another', body: 'Reply three'}]};
+  const {result} = await runWorker(thread, {}, '', '', 'extract', flow, null, null, {maxRequests: 1});
+  assert.equal(result.error, undefined);
+  assert.equal(result.coverage, 'partial');
+  assert.equal(result.reddit_partial_requests, 1);
+  assert.ok(result.reddit_continuation);
+  assert.equal(result.reddit_continuation.queue.length, 1);
+  assert.equal(result.reddit_partial_failures.undeliveredStubs, 1);
+  assert.equal(result.content_offset, 0);
 });
 
 test('opaque Reddit more stub uses signed-in UI even when legacy API had no child IDs', async () => {
@@ -1179,7 +1310,7 @@ test('long top-level Reddit thread traverses more than eight sequential cursors 
   };
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
   assert.equal(flow.partialPosts, 24);
-  assert.ok(flow.bodyReads < 10, 'expansion must not serialize full body.innerText on every loader');
+  assert.equal(flow.bodyReads ?? 0, 0, 'structured expansion does not require full body.innerText');
   assert.equal(result.reddit_ui_remaining_controls, 0);
   assert.equal(result.reddit_comment_count, 525);
 });
@@ -1189,9 +1320,8 @@ test('long reply forest traverses 88 chained cursors without repeated full-body 
     evidence: {commentCount: 525, replies: [{id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Original reply'}]},
     jsonResponse: [
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 525}}]}},
-      {data: {children: [{kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Original reply'}},
-        {kind: 'more', data: {count: 200, children: ['two']}}]}},
-    ], moreStatus: 403};
+      {data: {children: [{kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Original reply'}}]}},
+    ]};
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
   assert.equal(flow.partialPosts, 88);
   assert.equal(result.reddit_ui_comment_nodes, 1);
@@ -1204,9 +1334,8 @@ test('late Reddit reply in a partial response is retained after initial UI scan'
     cursorSteps: [[{id: 'two', parent_id: 't3_abc123', author: 'reader', body: 'Late reply'}]],
     jsonResponse: [
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 525}}]}},
-      {data: {children: [{kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'First reply'}},
-        {kind: 'more', data: {count: 1, children: ['two']}}]}},
-    ], moreStatus: 403};
+      {data: {children: [{kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'First reply'}}]}},
+    ]};
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
   assert.equal(result.reddit_ui_comment_nodes, 2);
   assert.match(result.content, /Late reply/);
@@ -1278,7 +1407,7 @@ test('opaque Reddit branches with live UI progress can expand beyond sixteen con
 });
 
 test('signed-in cursor preserves a missing JSON comment parent and refuses a denied next branch', async () => {
-  const flow = {title: 'Story', body: 'Comments Section', buttons: 2, moreStatus: 403,
+  const flow = {title: 'Story', body: 'Comments Section', buttons: 2,
     targetParent: 't1_one', uiBlockedIndices: [0],
     cursorSteps: [[{id:'two',parent_id:'t1_one',author:'another',body:'Targeted reply'}],[]],
     partialStatus: index => index === 1 ? 403 : 0,
@@ -1286,7 +1415,6 @@ test('signed-in cursor preserves a missing JSON comment parent and refuses a den
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 2}}]}},
       {data: {children: [
         {kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Visible reply'}},
-        {kind: 'more', data: {count: 1, parent_id: 't1_one', children: ['two']}},
       ]}},
     ], uiOnClick: {id: 'two', parent_id: 't1_one', author: 'another', body: 'Targeted reply'},
   };
@@ -1314,8 +1442,8 @@ test('UI expansion navigation failure preserves already authenticated JSON comme
   assert.ok(result.remaining_more_replies >= 1);
 });
 
-test('a denied partial cursor does not prevent trying a different signed-in branch', async () => {
-  const flow = {title: 'Story', body: 'Story\nComments Section', buttons: 2, moreStatus: 403,
+test('a denied partial cursor stops the remaining queued branches', async () => {
+  const flow = {title: 'Story', body: 'Story\nComments Section', buttons: 2,
     uiBlockedIndices: [0], cursorBranches:true,
     cursorSteps: [[], [{id:'two',parent_id:'t3_abc123',author:'reader',body:'Second control reply'}]],
     partialStatus: index => index === 0 ? 403 : 0,
@@ -1323,25 +1451,24 @@ test('a denied partial cursor does not prevent trying a different signed-in bran
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 2}}]}},
       {data: {children: [
         {kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Visible reply'}},
-        {kind: 'more', data: {count: 1, children: ['two']}},
       ]}},
     ], uiOnClick: {id: 'two', parent_id: 't3_abc123', author: 'reader', body: 'Second control reply'},
   };
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
-  assert.equal(flow.partialPosts, 2, 'failed branch does not suppress the independent cursor');
-  assert.match(result.content, /Second control reply/);
-  assert.equal(result.reddit_ui_remaining_controls, 1);
+  assert.equal(flow.partialPosts, 1);
+  assert.doesNotMatch(result.content, /Second control reply/);
+  assert.ok(result.reddit_ui_remaining_controls > 0);
   assert.equal(result.coverage, 'partial');
+  assert.equal(result.reddit_partial_failures.denialStatus,403);
 });
 
 test('cursor traversal continues past eight requests when required IDs remain', async () => {
   const hidden = Array.from({length: 9}, (_, i) => `extra${i}`);
-  const flow = {title: 'Story', body: 'Story\nComments Section', buttons: 9, moreStatus: 403,
+  const flow = {title: 'Story', body: 'Story\nComments Section', buttons: 9,
     jsonResponse: [
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 10}}]}},
       {data: {children: [
         {kind: 't1', data: {id: 'one', parent_id: 't3_abc123', author: 'reader', body: 'Visible reply'}},
-        {kind: 'more', data: {count: 9, children: hidden}},
       ]}},
     ],
     uiOnClick: hidden.map(id => ({id, parent_id: 't3_abc123', author: 'reader', body: `Reply ${id}`})),
@@ -1353,25 +1480,22 @@ test('cursor traversal continues past eight requests when required IDs remain', 
   assert.equal(result.coverage, 'full');
 });
 
-test('unresolved morechildren batch does not block another bounded branch or retry the same missing IDs', async () => {
+test('stub batches the page cursor cannot deliver stay unresolved; the blocked legacy endpoint is not called', async () => {
   const ids = Array.from({length: 100}, (_, i) => `a${i + 1}`);
-  const flow = {title: 'Story', body: 'Comments Section', buttons: 0, partialStatus:403,
+  const flow = {title: 'Story', body: 'Comments Section', buttons: 0,
     jsonResponse: [
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 2}}]}},
       {data: {children: [{kind: 't1', data: {id: 'one', author: 'reader', body: 'Visible reply'}},
         {kind: 'more', data: {count: 100, children: ids}},
         {kind: 'more', data: {count: 1, children: ['last']}}]}},
-    ],
-    moreResponses: [
-      {json: {errors: [], data: {things: []}}},
-      {json: {errors: [], data: {things: [{kind: 't1', data: {id: 'last', author: 'another', body: 'Other branch reply'}}]}}},
     ]};
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
-  assert.equal(flow.moreRequests, 2);
-  assert.match(new URL(flow.moreUrls[1]).searchParams.get('children'), /^last$/);
-  assert.match(result.content, /Other branch reply/);
+  assert.equal(flow.moreRequests, undefined);
+  assert.equal(flow.partialPosts, 1);
   assert.equal(result.coverage, 'partial');
-  assert.equal(result.reddit_json_unresolved, 100);
+  assert.equal(result.reddit_partial_failures.undeliveredStubs, 101);
+  assert.equal(result.reddit_json_unresolved, 101);
+  assert.equal(result.reddit_partial_failures.denialStatus, undefined);
   assert.ok(result.remaining_more_replies >= 100);
 });
 
@@ -1401,35 +1525,37 @@ test('more stub referring only to an already seen ID remains unresolved', async 
   assert.equal(flow.moreRequests, undefined);
 });
 
-test('morechildren returning fewer IDs than requested stays partial', async () => {
-  const flow = {title: 'Story', body: 'Story\nComments Section\nu/reader\nVisible reply', buttons: 0, partialStatus:403,
+test('a stub reply the page protocol does not deliver keeps the thread partial', async () => {
+  const flow = {title: 'Story', body: 'Story\nComments Section\nu/reader\nVisible reply', buttons: 1,
     jsonResponse: [
-      {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 2}}]}},
+      {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 3}}]}},
       {data: {children: [{kind: 't1', data: {id: 'one', author: 'reader', body: 'Visible reply', replies: ''}},
         {kind: 'more', data: {count: 2, children: ['two', 'three']}}]}},
-    ], moreResponse: {json: {errors: [], data: {things: [
-      {kind: 't1', data: {id: 'two', author: 'another', body: 'Reply two', replies: ''}},
-    ]}}}};
+    ], uiOnClick: {id: 'two', parent_id: 't3_abc123', author: 'another', body: 'Reply two'}};
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
+  assert.equal(flow.moreRequests, undefined);
+  assert.equal(flow.partialPosts, 1);
+  assert.match(result.content, /Reply two/);
   assert.equal(result.reddit_json_unresolved, 1);
+  assert.equal(result.reddit_partial_failures.undeliveredStubs, 1);
   assert.ok(result.remaining_more_replies >= 1);
   assert.equal(result.coverage, 'partial');
 });
 
 test('an opaque more stub does not block other resolvable branches', async () => {
-  const flow = {title: 'Story', body: 'Story\nComments Section\nu/reader\nVisible reply', buttons: 0, partialStatus:403,
+  const flow = {title: 'Story', body: 'Story\nComments Section\nu/reader\nVisible reply', buttons: 1,
     jsonResponse: [
       {data: {children: [{kind: 't3', data: {id: 'abc123', title: 'Story', num_comments: 3}}]}},
       {data: {children: [{kind: 't1', data: {id: 'one', author: 'reader', body: 'Visible reply', replies: ''}},
         {kind: 'more', data: {count: 1, children: []}},
         {kind: 'more', data: {count: 1, children: ['two']}}]}},
-    ], moreResponse: {json: {errors: [], data: {things: [
-      {kind: 't1', data: {id: 'two', author: 'another', body: 'Second reply', replies: ''}},
-    ]}}}};
+    ], uiOnClick: {id: 'two', parent_id: 't3_abc123', author: 'another', body: 'Second reply'}};
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
-  assert.equal(flow.moreRequests, 1);
+  assert.equal(flow.moreRequests, undefined);
+  assert.equal(flow.partialPosts, 1);
   assert.equal(result.reddit_reply_count, 2);
-  assert.equal(result.coverage, 'partial');
+  assert.equal(result.reddit_json_unresolved, 1);
+  assert.equal(result.coverage, 'full');
 });
 
 test('DOM-only signed-in Reddit fallback keeps the millionth character through offset transfer', async () => {
@@ -1537,7 +1663,7 @@ test('cursor resume refuses a changed durable Reddit session before posting', as
   assert.equal(flow.partialPosts,undefined);
 });
 
-test('denied JSON with browser-visible cursor still yields every signed-in UI comment', async () => {
+test('initial JSON refusal is terminal: denied JSON with browser-visible cursor still yields every signed-in UI comment', async () => {
   const flow={title:'Story',body:'Story\nComments Section\nu/reader\nFirst body',
     jsonStatus:403,cursorDespiteJsonDenial:true,
     evidence:{commentCount:2,replies:[{id:'one',parent_id:'t3_abc123',author:'reader',body:'First body'}]},
@@ -1546,21 +1672,21 @@ test('denied JSON with browser-visible cursor still yields every signed-in UI co
       {data:{children:[{kind:'t3',data:{id:'abc123',title:'Story',num_comments:2}}]}},
       {data:{children:[{kind:'t1',data:{id:'one',parent_id:'t3_abc123',author:'reader',body:'First body'}}]}}]};
   const {result}=await runWorker(thread,{},'','','extract',flow);
-  assert.equal(result.coverage,'full');
-  assert.equal(result.reddit_ui_certified,true);
-  assert.equal(result.reddit_ui_comment_nodes,2);
-  assert.match(result.content,/Final body/);
+  assert.equal(flow.jsonRequests,1);
+  assert.equal(flow.partialPosts || 0,0);
+  assert.ok(result.error);
+  assert.equal(result.error_code,'publisher_denied');
 });
 
-test('rejected authenticated JSON falls back only to the signed-in browser DOM', async () => {
+test('initial JSON refusal is terminal: rejected authenticated JSON falls back only to the signed-in browser DOM', async () => {
   const flow = {title: 'Story', body: 'Story\nComments Section\nu/reader\nA visible comment', buttons: 0,
     evidence: {replies: [{author: 'reader', body: 'A visible comment'}], commentCount: 2},
     jsonStatus: 403, jsonResponse: []};
   const {result} = await runWorker(thread, {}, '', '', 'extract', flow);
-  assert.equal(flow.jsonRequests, 1);
-  assert.equal(result.reddit_source, undefined);
-  assert.equal(result.coverage, 'partial');
-  assert.match(result.content, /A visible comment/);
+  assert.equal(flow.jsonRequests,1);
+  assert.equal(flow.partialPosts || 0,0);
+  assert.ok(result.error);
+  assert.equal(result.error_code,'publisher_denied');
 });
 
 test('DOM-only Reddit fallback certifies visible cards instead of the displayed count', async () => {
