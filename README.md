@@ -115,6 +115,35 @@ For an explicitly trusted FakeDNS router only, configure both core `security.fak
 
 The authenticated Ozon adapter uses an explicitly owned loopback Chrome endpoint and exact-tab leases. In a multiplex gateway or named profile, set a distinct `HERMES_LOCAL_BROWSER_CDP_PORT` in **each** profile (including the launch profile). The optional `HERMES_OZON_CDP_URL` must match `http://127.0.0.1:<port>` exactly; conflicting or absent profile ports fail closed. Only standalone single-profile installs without a configured local browser port retain the independent loopback override and legacy `:9228` default. See [deployment and lease migration](companions/DEPLOYMENT.md); a cleared public product is **not** account access. Failed attestation requires a durable sanitized outbox event before any explicitly anonymous public fallback. Configure your own `human_action_target` and `human_action_novnc_url` plus an independently owned dispatcher; no room IDs, production cron or notifications are installed by this repository.
 
+### Storefront attestation (required for signed-in Ozon reads)
+
+Use the profile's persistent Chrome. Sign in interactively, confirm the expected
+account at `https://www.ozon.ru/my/main`, and verify that the visible profile
+header and cabinet avatar agree. The `/my/` Ozon ID route may require separate
+SSO and is not the storefront session probe. Do not visit SSO, click logout or
+export cookies to test this. The reader uses a new background tab, read-only
+origin rules, personal menu controls and a profile-local display marker. It also
+checks the target header before returning any content.
+
+Provision `$HERMES_HOME/state/ozon-storefront-<port>.sha256` only in the intended
+profile after confirming the account. Use a regular owner-only file (0600), no
+symlinks. Its content is the lowercase hexadecimal SHA-256 of the UTF-8 lowercase
+first name, one space and lowercase surname initial with a final dot, excluding
+the notification badge. Hash the text without a trailing newline; a newline after
+the digest is allowed. Treat even this digest as private. It is a display-label
+cross-check, not a unique identifier or credential. Do not copy it to another
+profile or auto-enroll from the first navigation. An absent, changed or unreadable
+marker, incomplete controls or mismatched target fails closed (`session_unverified`
+in the worker), not a request for a new login. A deliberate account change needs
+fresh owner verification and a new local marker.
+
+For the legacy single-browser worker at `4835f83`, keep its lease and cleanup
+contract. From this repository produce the two-file backport with
+`git diff -U1 21ba7e4 <storefront-fix-commit> -- ozon_authenticated.js tests/ozon_authenticated.test.js`
+and use `git apply -C1 --check` then `git apply -C1` in a clean staging copy of that
+baseline. Test both Node suites before deployment. Do not replace a multiplex
+worker with the legacy one. Each read launches a fresh Node process.
+
 The single-profile-only disposable public adapter accepts only its five-cookie non-login seed schema. It never takes login cookies from the persistent profile. It needs an explicitly provisioned private anonymous seed and, for headed use, the appropriate display/Xauthority environment. `HERMES_OZON_CHROME`, `HERMES_OZON_PROXY` and `HERMES_OZON_PUBLIC_SEED` are deployment choices, not bundled state. Optional remote SSH adapters default off and require exact `HERMES_OZON_REMOTE_HOST` opt-in; local mode never needs an SSH identity. Sharing a router is not a new geographical exit.
 
 ## Tests and updates
