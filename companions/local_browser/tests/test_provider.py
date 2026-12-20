@@ -998,3 +998,32 @@ def test_worker_success_also_reaps_lease(monkeypatch, tmp_path):
                                          'final_url': 'https://example.org/article'}), stderr=''))
     assert Provider().extract(['https://example.org/article'])[0]['content'] == 'Publisher body'
     assert reaped == [lease]
+
+
+def test_private_notice_only_after_actionable_empty_search(monkeypatch, tmp_path):
+    import hermes_constants
+    import sqlite3
+    monkeypatch.setattr(hermes_constants, 'get_hermes_home', lambda: tmp_path)
+    state = tmp_path / 'state'
+    state.mkdir()
+    marker = state / 'web-private-notices.enabled'
+    db = state / 'web-human-action-outbox.sqlite'
+    data = {'engine_status': {'google': 'challenge'}, 'challenge': True,
+            'engine_human_action': {'google': 'captcha'}, 'results': []}
+    monkeypatch.setattr(module, '_worker', lambda *args: data)
+    provider = Provider()
+    provider.search('private terms')
+    assert not db.exists()
+    marker.touch(mode=0o600)
+    data['results'] = [{'title': 'ok', 'url': 'https://example.org/', 'engine': 'yandex'}]
+    assert provider.search('private terms')['success']
+    data.update(results=[], engine_human_action={})
+    provider.search('private terms')
+    assert not db.exists()
+    data['engine_human_action'] = {'google': 'captcha'}
+    provider.search('private terms')
+    provider.search('private terms')
+    assert db.is_file()
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('select site,kind,generation from issues').fetchall() == [('www.google.com', 'captcha', 1)]
+    assert b'private terms' not in db.read_bytes()

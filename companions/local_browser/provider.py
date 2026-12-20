@@ -378,16 +378,13 @@ def _stage_search_handoff(home, query, candidate, lease_path, epoch):
         return False
 
 
-def _enqueue_auth_failure(url: str, kind: str) -> None:
+def _enqueue_auth_failure(url: str, kind: str, *, notice_only: bool = False) -> None:
     """Record a verified auth-path failure when local-browser is selected directly."""
     if kind not in {"captcha", "login_required", "verification_required", "auth_unavailable"}:
         return
     try:
         from hermes_cli.config import load_config
         from hermes_constants import get_hermes_home
-        raw = ((load_config().get("web") or {}).get("resilient_extract") or {})
-        if not raw.get("human_action_target") or not raw.get("human_action_novnc_url"):
-            return
         sibling = Path(__file__).resolve().parents[1] / "resilient_extract" / "human_action.py"
         spec = importlib.util.spec_from_file_location("resilient_web_human_action", sibling)
         if spec is None or spec.loader is None:
@@ -395,6 +392,12 @@ def _enqueue_auth_failure(url: str, kind: str) -> None:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         home = Path(get_hermes_home())
+        if not module.private_notices(home):
+            if notice_only:
+                return
+            raw = ((load_config().get("web") or {}).get("resilient_extract") or {})
+            if not raw.get("human_action_target") or not raw.get("human_action_novnc_url"):
+                return
         module.HumanActionOutbox(home / "state" / "web-human-action-outbox.sqlite",
                                  home / "kanban.db").enqueue(url, kind)
     except Exception as exc:
@@ -476,6 +479,21 @@ class LocalBrowserProvider(WebSearchProvider):
             if data.get('recovered_after_handoff'):
                 payload['recovered_after_handoff'] = True
             return {"success": True, "data": payload}
+        # No query, retained target, or screen URL in notification-only mode.
+        if not _handoff.settings(home):
+            actions = data.get('engine_human_action') or {}
+            for engine in priority:
+                status = statuses.get(engine)
+                if (status == 'challenge' and isinstance(actions, dict)
+                        and actions.get(engine) == 'captcha'):
+                    kind = 'captcha'
+                elif status in ('login_required', 'verification_required'):
+                    kind = str(status)
+                else:
+                    continue
+                origin = 'https://yandex.kz/' if engine == 'yandex' else 'https://www.google.com/'
+                _enqueue_auth_failure(origin, kind, notice_only=True)
+                break
         if data.get('human_action_pending') is True:
             search_meta['human_action_pending'] = True
         if data.get("challenge") and not auth_recovery:

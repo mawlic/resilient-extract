@@ -26,9 +26,9 @@ from urllib.request import Request, urlopen
 
 from agent.web_search_provider import WebSearchProvider
 try:
-    from .human_action import HumanActionOutbox, KINDS as HUMAN_ACTION_KINDS
+    from .human_action import HumanActionOutbox, KINDS as HUMAN_ACTION_KINDS, private_notices
 except ImportError:  # The standalone provider test imports provider.py directly.
-    from human_action import HumanActionOutbox, KINDS as HUMAN_ACTION_KINDS
+    from human_action import HumanActionOutbox, KINDS as HUMAN_ACTION_KINDS, private_notices
 
 
 logger = logging.getLogger(__name__)
@@ -763,6 +763,15 @@ class ResilientExtractProvider(WebSearchProvider):
     # Core must not run a second, unvalidated whole-batch rescue after it returns.
     owns_extract_rescue = True
 
+    def _notice_sink(self):
+        if self._human_action_notifier is not None:
+            return self._human_action_notifier
+        from hermes_constants import get_hermes_home
+        home = Path(get_hermes_home())
+        if private_notices(home):
+            return HumanActionOutbox(home / 'state/web-human-action-outbox.sqlite', home / 'kanban.db').enqueue
+        return None
+
     def requires_authenticated_origin(self, url: str) -> bool:
         """Bypass the shared cache for signed-in Reddit and dynamic public X post views.
 
@@ -1095,10 +1104,10 @@ class ResilientExtractProvider(WebSearchProvider):
                     row["raw_content"] = ""
                     row["status_code"] = status
                 if getattr(provider, "name", "") == "local-browser" and row.get("human_action") in HUMAN_ACTION_KINDS:
-                    if self._human_action_notifier is not None:
+                    if (notify := self._notice_sink()) is not None:
                         try:
                             await asyncio.wait_for(
-                                asyncio.to_thread(self._human_action_notifier, url, row["human_action"]),
+                                asyncio.to_thread(notify, url, row["human_action"]),
                                 timeout=0.8,
                             )
                         except Exception as exc:
@@ -1827,16 +1836,17 @@ class ResilientExtractProvider(WebSearchProvider):
                     "error": str(item.get("error") or "Authenticated session not verified"),
                     "human_action": action}
             ticket_recorded = False
-            if self._human_action_notifier is not None:
+            if (notify := self._notice_sink()) is not None:
                 try:
                     await asyncio.wait_for(asyncio.to_thread(
-                        self._human_action_notifier, url, action), timeout=0.8)
+                        notify, url, action), timeout=0.8)
                     # False from enqueue means either an existing issue OR a
                     # rejected URL. A successful call alone cannot distinguish
                     # those cases; only readback of the exact site/kind can.
-                    outbox = getattr(self._human_action_notifier, "__self__", None)
+                    outbox = getattr(notify, "__self__", None)
                     verifier = getattr(outbox, "has_active_ticket", None)
-                    if callable(verifier):
+                    # A private notice alone must never authorize anonymous rescue.
+                    if notify is self._human_action_notifier and callable(verifier):
                         ticket_recorded = bool(await asyncio.wait_for(
                             asyncio.to_thread(verifier, url, action), timeout=0.8))
                 except Exception as exc:
