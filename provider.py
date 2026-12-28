@@ -1602,7 +1602,7 @@ class ResilientExtractProvider(WebSearchProvider):
 
         async def one(url):
             try:
-                if _github_raw_target(url):
+                if _github_raw_target(url) and not self.requires_authenticated_origin(url):
                     async with raw_budget:
                         return await asyncio.wait_for(asyncio.to_thread(_github_raw_read, url),
                                                       timeout=min(8, self._per_url_timeout_seconds))
