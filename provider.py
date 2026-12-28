@@ -758,6 +758,54 @@ class BrowserFallbackAdapter:
         return recovered
 
 
+def _github_raw_target(url: str) -> bool:
+    try:
+        p = urlparse(url)
+        parts = unquote(p.path).split('/')[1:]
+        return (p.scheme == 'https' and p.netloc == 'raw.githubusercontent.com'
+                and not (p.query or p.fragment or p.params)
+                and len(parts) >= 4 and '%2f' not in p.path.lower()
+                and all(part not in ('', '.', '..') for part in parts)
+                and not any(c in unquote(p.path) for c in '\\\r\n\x00'))
+    except (ValueError, TypeError):
+        return False
+
+
+def _github_raw_read(url: str, *, opener=None) -> Dict[str, Any]:
+    from urllib.error import HTTPError
+    from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
+
+    row = {'url': url, 'title': unquote(urlparse(url).path.rsplit('/', 1)[-1]),
+           'content': '', 'backend_used': 'github-raw-direct', 'attempted_backends': ['github-raw-direct']}
+    if not _github_raw_target(url):
+        return {**row, 'error': 'Not an eligible public GitHub Raw URL'}
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    if opener is None:
+        opener = build_opener(ProxyHandler({}), NoRedirect()).open
+    req = Request(url, headers={'Accept': 'text/plain, application/json, application/xml',
+                                'Accept-Encoding': 'identity', 'User-Agent': 'Hermes public raw reader'})
+    limit = 2 * 1024 * 1024
+    try:
+        with opener(req, timeout=5) as response:
+            mime = response.headers.get_content_type()
+            if response.status != 200 or mime in ('text/html', 'application/xhtml+xml') or not (
+                    mime.startswith('text/') or mime in ('application/json', 'application/xml', 'application/yaml', 'application/javascript')):
+                return {**row, 'error': 'GitHub Raw returned an unsupported response type'}
+            data = response.read(limit + 1)
+        if len(data) > limit:
+            return {**row, 'error': 'GitHub Raw file exceeds the 2 MiB safety limit'}
+        text = data.decode('utf-8')
+        if not text.strip() or '\x00' in text or re.match(r'\s*(?:<!doctype\s+html|<html\b)', text, re.I):
+            return {**row, 'error': 'GitHub Raw returned empty content or an HTML shell'}
+        return {**row, 'content': text, 'coverage': 'full'}
+    except HTTPError as exc:
+        return {**row, 'error': f'GitHub Raw HTTP {exc.code}', 'status_code': exc.code}
+    except (OSError, UnicodeError, ValueError):
+        return {**row, 'error': 'GitHub Raw request or UTF-8 decoding failed'}
+
+
 class ResilientExtractProvider(WebSearchProvider):
     # This composite owns bounded fallback, typed policy failures and per-URL coverage.
     # Core must not run a second, unvalidated whole-batch rescue after it returns.
@@ -1550,9 +1598,14 @@ class ResilientExtractProvider(WebSearchProvider):
         browser_budget = {"remaining": self._max_browser_fallbacks_per_call, "lock": asyncio.Lock()}
         free_budget = {"remaining": self._max_keyless_fallbacks_per_call, "lock": asyncio.Lock()}
         ozon_budget = {"remaining": 2, "lock": asyncio.Lock()}
+        raw_budget = asyncio.Semaphore(4)
 
         async def one(url):
             try:
+                if _github_raw_target(url):
+                    async with raw_budget:
+                        return await asyncio.wait_for(asyncio.to_thread(_github_raw_read, url),
+                                                      timeout=min(8, self._per_url_timeout_seconds))
                 rows = await asyncio.wait_for(
                     self._extract_batch([url], _browser_budget=browser_budget,
                                         _free_budget=free_budget, _ozon_budget=ozon_budget, **kwargs),
@@ -1573,6 +1626,9 @@ class ResilientExtractProvider(WebSearchProvider):
 
         results = list(await asyncio.gather(*(one(url) for url in urls)))
         for item in results:
+            if item.get('backend_used') == 'github-raw-direct':
+                item.setdefault('coverage', 'unverified')
+                continue
             shell_reason = self._fallback_reason(item)
             if shell_reason in {"rate_limit_shell", "thin_page_shell", "login_shell", "article_teaser", "paywall"}:
                 item["content"] = ""
