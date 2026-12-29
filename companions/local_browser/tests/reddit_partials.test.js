@@ -601,6 +601,25 @@ test('a resumed read counts ledger IDs the page need not deliver again', async (
   assert.equal(resumed.reddit_json_unresolved,0);
 });
 
+test('durable ledger IDs survive the in-process worker continuation', async () => {
+  const h=harness({initial:doc([card('a')],[[route,'first']]),
+    fragments:{first:doc([card('b')],[[route,'next']]),next:doc([card('c')])}});
+  const original=h.page.context;
+  h.page.context=()=>({request:{...original().request,get:async()=>({status:()=>200,
+    headers:()=>({'content-type':'application/json'}),json:async()=>[
+      {data:{children:[{kind:'t3',data:{id:'1xhtwjm',title:'Fixture',num_comments:4}}]}},
+      {data:{children:[{kind:'t1',data:{id:'a',parent_id:'t3_1xhtwjm',author:'reader',body:'Readable text'}},
+        {kind:'more',data:{children:['m1'],count:1,parent_id:'t3_1xhtwjm'}}]}}]})}});
+  const first=await authenticatedRedditComments(h.page,URL,{maxRequests:1,
+    resume:{route,queue:[{src:route,cursor:'first'}],visited:[],comments:[],missingCursors:[],knownIds:['m1']}});
+  assert.equal(first.coverage,'partial');
+  assert.deepEqual(first.reddit_continuation.knownIds,['m1']);
+  const second=await authenticatedRedditComments(h.page,URL,{maxRequests:1,resume:first.reddit_continuation});
+  assert.equal(second.coverage,'full');
+  assert.equal(second.reddit_json_unresolved,0);
+  assert.deepEqual(h.requests.map(x=>x.options.form.cursor),['first','next']);
+});
+
 test('cursor POSTs are paced and a rate limit on the page protocol stops with a resumable queue', async () => {
   const h = harness({initial:doc([card('a')],[[route,'first'],[route,'second'],[route,'third']]),
     fragments:{first:doc([card('a')]),second:doc([card('a')]),third:doc([card('a')])}});

@@ -952,6 +952,40 @@ def test_archive_keeps_verified_post_and_pending_queue_at_deadline_without_reada
     assert 'error' in Provider().extract([url])[0]  # Public readers still require readable evidence.
 
 
+@pytest.mark.parametrize('denial', [None, 401, 403, 429])
+def test_archive_preserves_pending_verified_zero_reply_prefix_and_denial(monkeypatch, denial):
+    url = 'https://www.reddit.com/r/test/comments/abc123/'
+    state = {'route': '/svc/shreddit/more-comments/r/test/t3_abc123', 'queue': [{'cursor': 'fixture'}]}
+    data = {'url': url, 'final_url': url, 'title': 'Fixture', 'content': 'Fixture\nComments Section',
+            'authenticated': True, 'coverage': 'partial', 'partial': True, 'reddit_source': 'authenticated-json',
+            'reddit_post': {'id': 'abc123'}, 'reddit_comments': [], 'reddit_json_comment_nodes': 0,
+            'reddit_reply_count': 0, 'reddit_comment_count': 1, 'remaining_more_replies': 1,
+            'reddit_continuation': state,
+            'reddit_partial_failures': {'denialStatus': denial} if denial else {}}
+    monkeypatch.setattr(module, '_worker', lambda *args: dict(data))
+    row = Provider().extract([url], archive_full=True)[0]
+    assert row['coverage'] == 'partial' and 'error' not in row
+    assert row['reddit_post']['id'] == 'abc123' and row['reddit_comments'] == []
+    assert row.get('reddit_continuation_token')
+    assert (row.get('reddit_partial_failures') or {}).get('denialStatus') == denial
+    public = Provider().extract([url])[0]
+    assert not public.get('reddit_continuation_token') and public.get('error')
+    if denial:
+        assert public.get('error_code') == f'http_{denial}'
+    data['reddit_post'] = {'id': 'different'}
+    wrong = Provider().extract([url], archive_full=True)[0]
+    assert wrong.get('error') and not wrong.get('reddit_continuation_token')
+    if denial:
+        data['reddit_post'] = {'id': 'abc123'}
+        data.pop('reddit_continuation')
+        data['reddit_partial_failures']['retryAfter'] = 120
+        denied = Provider().extract([url], archive_full=True)[0]
+        assert denied['coverage'] == 'partial'
+        assert denied['reddit_partial_failures']['denialStatus'] == denial
+        assert denied['reddit_partial_failures']['retryAfter'] == 120
+        assert not denied.get('reddit_continuation_token')
+
+
 def test_reddit_worker_budget_covers_bounded_ui_expansion(monkeypatch, tmp_path):
     lease = tmp_path / 'owned-tab-lease.txt'
     lease.touch()

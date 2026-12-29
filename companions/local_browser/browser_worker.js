@@ -1139,7 +1139,10 @@ async function authenticatedRedditComments(page, url, {resume = null, maxRequest
     // is an observed reply, not an omitted body. Missing/empty JSON alone proves nothing.
     whitespaceIds: new Set(comments.filter(row => row.state === 'active' && row.body && !row.body.trim()).map(row => row.id)),
     resume, maxRequests, maxMillis, deadlineAt});
-  const continuation = fast.continuation || null;
+  // Ledger-only IDs from a durable checkpoint are still known when switching
+  // to the provider's private in-process continuation for the next segment.
+  const continuation = fast.continuation
+    ? {...fast.continuation, ...(known.size ? {knownIds:[...known]} : {})} : null;
   // Archive ledger contract: states are active/deleted/removed and every reply names a
   // parent. A media-only card is an ID-backed record without readable text; a card with no
   // parent fullname cannot be keyed and stays outside the ledger (counted, never dropped silently).
@@ -1202,6 +1205,7 @@ async function authenticatedRedditComments(page, url, {resume = null, maxRequest
       reddit_ui_certified: true, reddit_json_unresolved: opaque,
       remaining_more_replies: 0, expanded_replies_controls: fast.requests,
       reddit_ui_expanded: 1, reddit_partial_requests: fast.requests,
+      ...(fast.failureKinds.lowRateBudget ? {reddit_partial_failures:{lowRateBudget:1}} : {}),
       reddit_source: 'authenticated-json', reddit_post: redditPost, reddit_comments: comments,
       ...(resume ? {reddit_resumed: true} : {}),
       coverage: 'full', partial: false};

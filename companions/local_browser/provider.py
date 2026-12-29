@@ -684,28 +684,36 @@ class LocalBrowserProvider(WebSearchProvider):
                               isinstance(data.get("reddit_comments"), list) and
                               len(data["reddit_comments"]) == data["reddit_json_comment_nodes"] and
                               all(row.get("state") in {"deleted", "removed"} for row in data["reddit_comments"]))
-                # The archive can persist a verified post and unfinished queue even when
-                # no readable reply was reached before the worker deadline. This is not
-                # a successful public text extraction or an assertion of zero comments.
-                deadline_prefix = False
-                if (kwargs.get("archive_full") and data.get("reddit_deadline_exhausted") is True and
-                    data.get("coverage") == "partial" and data.get("partial") is True and
+                # A verified unfinished thread is useful to the archive even before
+                # the first readable reply. This does not certify zero or expose a
+                # checkpoint to the public extractor on a refusal.
+                failures = data.get("reddit_partial_failures")
+                denial = failures.get("denialStatus") if isinstance(failures, dict) else None
+                denied = type(denial) is int and denial in (401, 403, 429)
+                archive_prefix = False
+                if (kwargs.get("archive_full") and data.get("coverage") == "partial" and data.get("partial") is True and
                     data.get("authenticated") is True and data.get("reddit_source") == "authenticated-json" and
-                    isinstance(data.get("reddit_post"), dict) and isinstance(data.get("reddit_comments"), list) and
-                    isinstance(cursor_state, dict) and isinstance(cursor_state.get("queue"), list) and cursor_state["queue"]):
+                    isinstance(data.get("reddit_post"), dict) and isinstance(data.get("reddit_comments"), list)):
                     pattern = r"^/r/([a-z0-9_]+)/comments/([a-z0-9]+)(?:/|$)"
                     requested = re.match(pattern, urlparse(url).path.lower())
                     current = re.match(pattern, urlparse(final_url).path.lower())
-                    deadline_prefix = bool(requested and current and requested.groups() == current.groups() and
+                    pending = bool(requested and isinstance(cursor_state, dict) and
+                        cursor_state.get("route") == f"/svc/shreddit/more-comments/r/{requested[1]}/t3_{requested[2]}" and
+                        any(isinstance(cursor_state.get(k), list) and cursor_state[k] for k in ("queue", "jsonPending")))
+                    archive_prefix = bool(requested and current and requested.groups() == current.groups() and
                         urlparse(final_url).hostname in ("reddit.com", "www.reddit.com") and
                         data["reddit_post"].get("id") == requested[2] and
-                        cursor_state.get("route") == f"/svc/shreddit/more-comments/r/{requested[1]}/t3_{requested[2]}")
-                if not (zero or replies or tombstones or deadline_prefix or
+                        (pending or (denied and cursor_state is None)))
+                if not (zero or replies or tombstones or archive_prefix or
                         (type(data.get("content_offset")) is int and data["content_offset"] > 0 and
                          data.get("authenticated") is True and
                          data.get("reddit_source") in {"authenticated-json", "authenticated-ui"} and
                          type(reply_count) is int and reply_count > 0 and content.strip())):
-                    error = "Reddit thread has no identifiable reply bodies or corroborated zero comments"
+                    if denied and data.get("authenticated") is True:
+                        error = f"Reddit request refused (HTTP {denial})"
+                        error_code = f"http_{denial}"
+                    else:
+                        error = "Reddit thread has no identifiable reply bodies or corroborated zero comments"
             if not error and continuation_token and data.get("reddit_source") not in {"authenticated-json", "authenticated-ui"}:
                 error = "Reddit continuation lost authenticated thread evidence"
                 error_code = "invalid_continuation"
